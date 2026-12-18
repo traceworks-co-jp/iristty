@@ -14,9 +14,12 @@ authors = ["TraceWorks Co., Ltd."]
 repository = "https://github.com/traceworks-co-jp/iristty"
 
 [workspace.dependencies]
+async-trait = "0.1"
+portable-pty = "0.8"
+russh = "0.46"
+russh-keys = "0.46"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.40", features = ["full"] }
 zeroize = { version = "1.8", features = ["derive"] }
-portable-pty = "0.8"

@@ -1,8 +1,10 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use iristty_core::pty::{LocalPtyHandle, TerminalDimensions};
+use iristty_core::session::{SessionTransport, TransportError};
+use iristty_core::ssh::{SshAuthMethod, SshConnectRequest, SshSessionHandle};
 use iristty_hooks::{DefaultOssHooks, GuardrailDecision, SessionGuardrailHook};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
@@ -10,11 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, InvokeBody, Request, Response};
 use tauri::{AppHandle, Manager, State};
+use zeroize::Zeroizing;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 struct AppState {
-    sessions: Mutex<HashMap<String, Arc<LocalPtyHandle>>>,
+    sessions: Mutex<HashMap<String, Arc<dyn SessionTransport>>>,
     guardrail_hook: Arc<dyn SessionGuardrailHook>,
     portable_mode: bool,
     data_dir: PathBuf,
@@ -33,6 +36,37 @@ struct RuntimeInfo {
 struct SessionClosedEvent {
     session_id: String,
     reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SshConnectPayload {
+    host: String,
+    port: u16,
+    username: String,
+    auth_kind: String, // "password" | "privateKey"
+    password: Option<String>,
+    private_key_path: Option<String>,
+    passphrase: Option<String>,
+    environment: Option<String>,
+    cols: u16,
+    rows: u16,
+    trust_fingerprint_sha256: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum SshSpawnOutcome {
+    #[serde(rename_all = "camelCase")]
+    Connected {
+        session_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    HostKeyVerificationRequired {
+        host_port: String,
+        algorithm: String,
+        fingerprint_sha256: String,
+    },
 }
 
 fn resolve_data_dir() -> (bool, PathBuf) {
@@ -75,7 +109,7 @@ fn spawn_local_session(
         LocalPtyHandle::spawn_default_shell(TerminalDimensions { cols, rows })
             .map_err(|e| e.to_string())?;
 
-    let shared_handle = Arc::new(handle);
+    let shared_handle: Arc<dyn SessionTransport> = Arc::new(handle);
     {
         let mut map = state
             .sessions
@@ -104,15 +138,14 @@ fn spawn_local_session(
             }
         }
 
-        // ストリーム終了時：セッションマップから確実に除去し、ロック解放後にプロセスを回収する
         let removed = {
             let app_state = app.state::<AppState>();
-            let x = if let Ok(mut map) = app_state.sessions.lock() {
+            let res = if let Ok(mut map) = app_state.sessions.lock() {
                 map.remove(&reader_session_id)
             } else {
                 None
             };
-            x
+            res
         };
 
         if let Some(h) = removed {
@@ -125,6 +158,107 @@ fn spawn_local_session(
     });
 
     Ok(session_id)
+}
+
+#[tauri::command]
+async fn spawn_ssh_session(
+    mut payload: SshConnectPayload,
+    on_output: Channel<Response>,
+    on_closed: Channel<SessionClosedEvent>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SshSpawnOutcome, String> {
+    let auth = match payload.auth_kind.as_str() {
+        "privateKey" => {
+            let raw_path = payload
+                .private_key_path
+                .take()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if raw_path.is_empty() {
+                return Err("private key path is required".to_string());
+            }
+            let passphrase = payload
+                .passphrase
+                .take()
+                .filter(|p| !p.is_empty())
+                .map(Zeroizing::new);
+            SshAuthMethod::PrivateKeyFile {
+                key_path: PathBuf::from(raw_path),
+                passphrase,
+            }
+        }
+        _ => {
+            let pw = Zeroizing::new(payload.password.take().unwrap_or_default());
+            SshAuthMethod::Password(pw)
+        }
+    };
+
+    let session_id = format!("ssh-{}", NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed));
+    let known_hosts_path = state.data_dir.join("known_hosts.json");
+    let closed_session_id = session_id.clone();
+    let app_for_close = app.clone();
+
+    let connect_req = SshConnectRequest {
+        host: payload.host,
+        port: payload.port,
+        username: payload.username,
+        environment: payload.environment,
+        auth,
+        dims: TerminalDimensions {
+            cols: payload.cols,
+            rows: payload.rows,
+        },
+        known_hosts_path,
+        trust_fingerprint_sha256: payload.trust_fingerprint_sha256,
+    };
+
+    let handle_result = SshSessionHandle::connect_and_spawn(
+        connect_req,
+        move |bytes| on_output.send(Response::new(bytes)).is_ok(),
+        move |reason| {
+            let removed = {
+                let app_state = app_for_close.state::<AppState>();
+                let res = if let Ok(mut map) = app_state.sessions.lock() {
+                    map.remove(&closed_session_id)
+                } else {
+                    None
+                };
+                res
+            };
+            if let Some(h) = removed {
+                h.shutdown();
+                let _ = on_closed.send(SessionClosedEvent {
+                    session_id: closed_session_id,
+                    reason,
+                });
+            }
+        },
+    )
+    .await;
+
+    match handle_result {
+        Ok(ssh_handle) => {
+            let shared: Arc<dyn SessionTransport> = Arc::new(ssh_handle);
+            let mut map = state
+                .sessions
+                .lock()
+                .map_err(|_| "session map lock poisoned".to_string())?;
+            map.insert(session_id.clone(), shared);
+            Ok(SshSpawnOutcome::Connected { session_id })
+        }
+        Err(TransportError::HostKeyUntrusted {
+            host_port,
+            algorithm,
+            fingerprint_sha256,
+        }) => Ok(SshSpawnOutcome::HostKeyVerificationRequired {
+            host_port,
+            algorithm,
+            fingerprint_sha256,
+        }),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -142,22 +276,6 @@ async fn write_session_input(request: Request<'_>, state: State<'_, AppState>) -
             .map_err(|e| format!("invalid input payload: {e}"))?,
     };
 
-    if let Ok(text) = std::str::from_utf8(&payload) {
-        match state
-            .guardrail_hook
-            .evaluate_input("localhost", Some("local"), text)
-        {
-            GuardrailDecision::Allow => {}
-            GuardrailDecision::Deny { reason } => {
-                return Err(format!("Blocked by guardrail: {reason}"));
-            }
-            GuardrailDecision::RequireConfirmation { warning, .. } => {
-                return Err(format!("Confirmation required: {warning}"));
-            }
-        }
-    }
-
-    // グローバルMapロックは Arc クローンの一瞬だけ保持し、すぐ解放する
     let handle = {
         let map = state
             .sessions
@@ -167,6 +285,22 @@ async fn write_session_input(request: Request<'_>, state: State<'_, AppState>) -
             .cloned()
             .ok_or_else(|| format!("session not found: {session_id}"))?
     };
+
+    if let Ok(text) = std::str::from_utf8(&payload) {
+        match state.guardrail_hook.evaluate_input(
+            handle.host_label(),
+            handle.environment_tag(),
+            text,
+        ) {
+            GuardrailDecision::Allow => {}
+            GuardrailDecision::Deny { reason } => {
+                return Err(format!("Blocked by guardrail: {reason}"));
+            }
+            GuardrailDecision::RequireConfirmation { warning, .. } => {
+                return Err(format!("Confirmation required: {warning}"));
+            }
+        }
+    }
 
     handle.write_bytes(payload).map_err(|e| e.to_string())
 }
@@ -224,6 +358,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_runtime_info,
             spawn_local_session,
+            spawn_ssh_session,
             write_session_input,
             resize_session,
             close_session,
@@ -231,3 +366,4 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running IrisTTY desktop application");
 }
+

@@ -1,9 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
+import { SshConnectModal } from "./components/SshConnectModal";
 import { TerminalPane } from "./components/TerminalPane";
-
-type ViewState = "initial" | "editing" | "loading" | "empty" | "error" | "ready";
+import type {
+  EnvironmentTag,
+  PendingHostKeyPrompt,
+  SshConnectionDraft,
+  TabDescriptor,
+} from "./types/session";
 
 interface RuntimeInfo {
   version: string;
@@ -11,89 +16,213 @@ interface RuntimeInfo {
   dataDir: string;
 }
 
+let nextTabCounter = 1;
+
+function createLocalTab(label: string): TabDescriptor {
+  const id = `tab-${nextTabCounter++}`;
+  return {
+    tabId: id,
+    title: label,
+    environment: "local",
+    target: { kind: "local" },
+    backendSessionId: null,
+    status: "connecting",
+    errorMessage: null,
+    pendingHostKey: null,
+    cols: 120,
+    rows: 32,
+  };
+}
+
 export function App() {
   const { t, i18n } = useTranslation();
-  const [viewState, setViewState] = useState<ViewState>("loading");
+  const [tabs, setTabs] = useState<TabDescriptor[]>(() => [
+    createLocalTab("Local PowerShell"),
+  ]);
+  const [activeTabId, setActiveTabId] = useState<string>(() => tabs[0]?.tabId ?? "");
   const [filterText, setFilterText] = useState("");
-  const [sessionId, setSessionId] = useState<string | null>(null);
-  const [shellMounted, setShellMounted] = useState(true);
-  const [confirmingRestart, setConfirmingRestart] = useState(false);
-  const [dims, setDims] = useState({ cols: 120, rows: 32 });
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [sshModalOpen, setSshModalOpen] = useState(false);
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
   const [theme, setTheme] = useState<"dark" | "high-contrast-dark">("dark");
-  const [reloadNonce, setReloadNonce] = useState(0);
 
   useEffect(() => {
     void invoke<RuntimeInfo>("get_runtime_info").then(setRuntime);
   }, []);
 
-  const matchesHostFilter = useCallback(
-    (query: string) => {
-      const normalized = query.trim().toLowerCase();
-      if (!normalized) return true;
-      const label = t("localPowershell").toLowerCase();
-      return "local powershell".includes(normalized) || label.includes(normalized);
-    },
-    [t]
+  const activeTab = useMemo(
+    () => tabs.find((tab) => tab.tabId === activeTabId) ?? tabs[0] ?? null,
+    [activeTabId, tabs]
   );
+
+  const visibleTabs = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    if (!q) return tabs;
+    return tabs.filter(
+      (tab) =>
+        tab.title.toLowerCase().includes(q) ||
+        (tab.backendSessionId?.toLowerCase().includes(q) ?? false)
+    );
+  }, [filterText, tabs]);
 
   const handleSessionReady = useCallback(
-    (id: string, cols: number, rows: number) => {
-      setSessionId(id);
-      setDims({ cols, rows });
-      setErrorMessage(null);
-      setFilterText((currentFilter) => {
-        if (currentFilter.trim().length > 0) {
-          setViewState(matchesHostFilter(currentFilter) ? "editing" : "empty");
-        } else {
-          setViewState("ready");
-        }
-        return currentFilter;
-      });
+    (tabId: string, sessionId: string, cols: number, rows: number) => {
+      setTabs((prev) =>
+        prev.map((tab) =>
+          tab.tabId === tabId
+            ? {
+                ...tab,
+                backendSessionId: sessionId,
+                status: "ready",
+                errorMessage: null,
+                pendingHostKey: null,
+                cols,
+                rows,
+              }
+            : tab
+        )
+      );
     },
-    [matchesHostFilter]
+    []
   );
 
-  const handleDimensionsChange = useCallback((cols: number, rows: number) => {
-    setDims({ cols, rows });
+  const handleHostKeyRequired = useCallback(
+    (tabId: string, prompt: PendingHostKeyPrompt) => {
+      setTabs((prev) =>
+        prev.map((tab) =>
+          tab.tabId === tabId
+            ? {
+                ...tab,
+                backendSessionId: null,
+                status: "closed",
+                pendingHostKey: prompt,
+                errorMessage: null,
+              }
+            : tab
+        )
+      );
+    },
+    []
+  );
+
+  const handleDimensionsChange = useCallback((tabId: string, cols: number, rows: number) => {
+    setTabs((prev) =>
+      prev.map((tab) => (tab.tabId === tabId ? { ...tab, cols, rows } : tab))
+    );
   }, []);
 
-  const handleSessionClosed = useCallback((reason?: string | null) => {
-    setSessionId(null);
-    setShellMounted(false);
-    setConfirmingRestart(false);
-    if (reason) {
-      setErrorMessage(reason);
-      setViewState("error");
-    } else {
-      setErrorMessage(null);
-      setViewState("initial");
-    }
+  const handleSessionClosed = useCallback((tabId: string, reason?: string | null) => {
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.tabId === tabId
+          ? {
+              ...tab,
+              backendSessionId: null,
+              status: reason ? "error" : "closed",
+              errorMessage: reason ?? null,
+            }
+          : tab
+      )
+    );
   }, []);
 
-  const handleSessionError = useCallback((message: string) => {
-    setErrorMessage(message);
-    setViewState("error");
+  const handleSessionError = useCallback((tabId: string, message: string) => {
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.tabId === tabId
+          ? { ...tab, status: "error", errorMessage: message }
+          : tab
+      )
+    );
   }, []);
 
-  const handleFilterChange = (value: string) => {
-    setFilterText(value);
-    if (!sessionId) return;
-    if (value.trim().length === 0) {
-      setViewState("ready");
-    } else {
-      setViewState(matchesHostFilter(value) ? "editing" : "empty");
-    }
+  const openNewLocalTab = () => {
+    const newTab = createLocalTab(t("localPowershell"));
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(newTab.tabId);
   };
 
-  const startOrRestartShell = () => {
-    setConfirmingRestart(false);
-    setSessionId(null);
-    setErrorMessage(null);
-    setViewState("loading");
-    setShellMounted(true);
-    setReloadNonce((n) => n + 1);
+  const openNewSshTab = (draft: SshConnectionDraft) => {
+    setSshModalOpen(false);
+    const id = `tab-${nextTabCounter++}`;
+    const newTab: TabDescriptor = {
+      tabId: id,
+      title: `${draft.username}@${draft.host}:${draft.port}`,
+      environment: draft.environment,
+      target: { kind: "ssh", config: draft },
+      backendSessionId: null,
+      status: "connecting",
+      errorMessage: null,
+      pendingHostKey: null,
+      cols: 120,
+      rows: 32,
+    };
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(id);
+  };
+
+  const trustHostKeyAndReconnect = (tab: TabDescriptor) => {
+    if (tab.target.kind !== "ssh" || !tab.pendingHostKey) return;
+    const trustedConfig: SshConnectionDraft = {
+      ...tab.target.config,
+      trustFingerprintSha256: tab.pendingHostKey.fingerprintSha256,
+    };
+    setTabs((prev) =>
+      prev.map((item) =>
+        item.tabId === tab.tabId
+          ? {
+              ...item,
+              target: { kind: "ssh", config: trustedConfig },
+              status: "connecting",
+              pendingHostKey: null,
+              errorMessage: null,
+            }
+          : item
+      )
+    );
+  };
+
+  const reconnectTab = (tab: TabDescriptor) => {
+    const freshTarget =
+      tab.target.kind === "local"
+        ? ({ kind: "local" } as const)
+        : ({ kind: "ssh", config: { ...tab.target.config } } as const);
+    setTabs((prev) =>
+      prev.map((item) =>
+        item.tabId === tab.tabId
+          ? {
+              ...item,
+              target: freshTarget,
+              backendSessionId: null,
+              status: "connecting",
+              errorMessage: null,
+              pendingHostKey: null,
+            }
+          : item
+      )
+    );
+  };
+
+  const closeTab = (tabId: string) => {
+    setTabs((prev) => {
+      const remaining = prev.filter((item) => item.tabId !== tabId);
+      if (activeTabId === tabId) {
+        setActiveTabId(remaining[remaining.length - 1]?.tabId ?? "");
+      }
+      return remaining;
+    });
+  };
+
+  const envBadgeLabel = (env: EnvironmentTag) => {
+    switch (env) {
+      case "production":
+        return t("envProduction");
+      case "staging":
+        return t("envStaging");
+      case "development":
+        return t("envDevelopment");
+      default:
+        return t("envLocal");
+    }
   };
 
   const toggleLanguage = () => {
@@ -106,10 +235,16 @@ export function App() {
       <header className="topbar">
         <div className="topbar-left">
           <span className="brand-title">{t("brand")}</span>
-          <span className="env-badge" aria-label={t("envLocal")}>
-            <span>●</span>
-            <span>{t("envLocal")}</span>
-          </span>
+          {activeTab && (
+            <span
+              className="env-badge"
+              data-env={activeTab.environment}
+              aria-label={envBadgeLabel(activeTab.environment)}
+            >
+              <span>{activeTab.environment === "production" ? "▲" : "●"}</span>
+              <span>{envBadgeLabel(activeTab.environment)}</span>
+            </span>
+          )}
         </div>
         <div className="topbar-right">
           <button type="button" className="btn btn-secondary" onClick={toggleLanguage}>
@@ -124,40 +259,17 @@ export function App() {
           >
             {theme === "dark" ? t("highContrastOff") : t("highContrastOn")}
           </button>
-
-          {/* シェル未起動時は単一 Primary アクション、稼働中の再起動は破壊的操作として分離・確認ステップ必須化 */}
-          {!sessionId ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={viewState === "loading"}
-              onClick={startOrRestartShell}
-            >
-              {viewState === "loading" ? t("startingShell") : t("openLocalShell")}
-            </button>
-          ) : confirmingRestart ? (
-            <div className="confirm-group" role="group" aria-label={t("confirmRestartPrompt")}>
-              <span className="confirm-label">{t("confirmRestartPrompt")}</span>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => setConfirmingRestart(false)}
-              >
-                {t("cancel")}
-              </button>
-              <button type="button" className="btn btn-danger" onClick={startOrRestartShell}>
-                {t("confirmRestartAction")}
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-danger-outline"
-              onClick={() => setConfirmingRestart(true)}
-            >
-              {t("restartShell")}
-            </button>
-          )}
+          <button type="button" className="btn btn-secondary" onClick={openNewLocalTab}>
+            {t("newLocalTab")}
+          </button>
+          {/* IRIS-UI-004: Single primary action in top region */}
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setSshModalOpen(true)}
+          >
+            {t("newSshConnection")}
+          </button>
         </div>
       </header>
 
@@ -169,70 +281,191 @@ export function App() {
             className="search-input"
             placeholder={t("filterPlaceholder")}
             value={filterText}
-            onChange={(e) => handleFilterChange(e.target.value)}
+            onChange={(e) => setFilterText(e.target.value)}
           />
 
-          {viewState === "initial" && (
+          {tabs.length === 0 ? (
             <div className="state-card">
               <span>{t("stateInitial")}</span>
-              <button type="button" className="btn btn-primary" onClick={startOrRestartShell}>
-                {t("openLocalShell")}
+              <button type="button" className="btn btn-secondary" onClick={openNewLocalTab}>
+                {t("newLocalTab")}
               </button>
             </div>
-          )}
-
-          {viewState === "loading" && (
-            <div className="state-card">
-              <span>{t("stateLoading")}</span>
-            </div>
-          )}
-
-          {viewState === "empty" && (
+          ) : visibleTabs.length === 0 ? (
             <div className="state-card">
               <span>{t("stateEmpty", { query: filterText })}</span>
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => handleFilterChange("")}
+                onClick={() => setFilterText("")}
               >
                 {t("clearFilter")}
               </button>
             </div>
-          )}
-
-          {viewState === "error" && (
-            <div className="state-card state-card-error" role="alert">
-              <strong>{t("errorTitle")}</strong>
-              <span>{errorMessage ?? t("errorFallback")}</span>
-              <button type="button" className="btn btn-secondary" onClick={startOrRestartShell}>
-                {t("retryConnection")}
-              </button>
-            </div>
-          )}
-
-          {(viewState === "ready" || viewState === "editing") && sessionId && (
+          ) : (
             <div className="session-list">
-              <button type="button" className="session-item" data-active="true">
-                <span>{t("localPowershell")}</span>
-                <span className="tabular-nums">{sessionId}</span>
-              </button>
+              {visibleTabs.map((tab) => (
+                <button
+                  key={tab.tabId}
+                  type="button"
+                  className="session-item"
+                  data-active={tab.tabId === activeTab?.tabId}
+                  onClick={() => setActiveTabId(tab.tabId)}
+                >
+                  <span>{tab.title}</span>
+                  <span className="tabular-nums">
+                    {tab.backendSessionId ?? tab.status}
+                  </span>
+                </button>
+              ))}
             </div>
           )}
         </aside>
 
-        <main className="terminal-stage">
-          {shellMounted && (
-            <TerminalPane
-              key={reloadNonce}
-              theme={theme}
-              onSessionReady={handleSessionReady}
-              onDimensionsChange={handleDimensionsChange}
-              onSessionClosed={handleSessionClosed}
-              onSessionError={handleSessionError}
-            />
-          )}
-        </main>
+        <div className="main-column">
+          <div className="tabbar" role="tablist">
+            {tabs.map((tab) => (
+              <div
+                key={tab.tabId}
+                role="tab"
+                tabIndex={0}
+                aria-selected={tab.tabId === activeTab?.tabId}
+                className="tab-chip"
+                data-active={tab.tabId === activeTab?.tabId}
+                data-env={tab.environment}
+                onClick={() => setActiveTabId(tab.tabId)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    setActiveTabId(tab.tabId);
+                  }
+                }}
+              >
+                <span>{tab.environment === "production" ? "▲" : "●"}</span>
+                <span>{tab.title}</span>
+                <button
+                  type="button"
+                  className="tab-close-btn"
+                  aria-label={t("closeTab")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTab(tab.tabId);
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <main className="terminal-stage">
+            {tabs.map((tab) => {
+              const isCurrent = tab.tabId === activeTab?.tabId;
+              return (
+                <div
+                  key={tab.tabId}
+                  className="terminal-pane-wrapper"
+                  data-hidden={!isCurrent}
+                >
+                  {tab.pendingHostKey ? (
+                    <div className="state-card state-card-warning overlay-panel" role="alert">
+                      <strong>{t("tofuTitle")}</strong>
+                      <span>
+                        {t("tofuDescription", {
+                          hostPort: tab.pendingHostKey.hostPort,
+                        })}
+                      </span>
+                      <div className="code-fingerprint">
+                        <div>
+                          {t("tofuAlgorithm")}: {tab.pendingHostKey.algorithm}
+                        </div>
+                        <div>
+                          {t("tofuFingerprint")}: {tab.pendingHostKey.fingerprintSha256}
+                        </div>
+                      </div>
+                      <div className="modal-actions">
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => closeTab(tab.tabId)}
+                        >
+                          {t("cancel")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => trustHostKeyAndReconnect(tab)}
+                        >
+                          {t("tofuTrustAction")}
+                        </button>
+                      </div>
+                    </div>
+                  ) : tab.status === "error" ? (
+                    <div className="state-card state-card-error overlay-panel" role="alert">
+                      <strong>{t("errorTitle")}</strong>
+                      <span>{tab.errorMessage ?? t("errorFallback")}</span>
+                      <div className="modal-actions">
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => closeTab(tab.tabId)}
+                        >
+                          {t("closeTab")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => reconnectTab(tab)}
+                        >
+                          {t("retryConnection")}
+                        </button>
+                      </div>
+                    </div>
+                  ) : tab.status === "closed" ? (
+                    <div className="state-card overlay-panel">
+                      <span>{t("errorFallback")}</span>
+                      <div className="modal-actions">
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => closeTab(tab.tabId)}
+                        >
+                          {t("closeTab")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => reconnectTab(tab)}
+                        >
+                          {t("retryConnection")}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <TerminalPane
+                      tabId={tab.tabId}
+                      isActive={isCurrent}
+                      target={tab.target}
+                      theme={theme}
+                      onSessionReady={handleSessionReady}
+                      onHostKeyRequired={handleHostKeyRequired}
+                      onDimensionsChange={handleDimensionsChange}
+                      onSessionClosed={handleSessionClosed}
+                      onSessionError={handleSessionError}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </main>
+        </div>
       </div>
+
+      {sshModalOpen && (
+        <SshConnectModal
+          onSubmit={openNewSshTab}
+          onCancel={() => setSshModalOpen(false)}
+        />
+      )}
 
       <footer className="statusbar tabular-nums">
         <span>
@@ -245,8 +478,9 @@ export function App() {
         </span>
         <span>
           {t("statusMetrics", {
-            cols: dims.cols,
-            rows: dims.rows,
+            count: tabs.length,
+            cols: activeTab?.cols ?? 120,
+            rows: activeTab?.rows ?? 32,
             version: runtime?.version ?? "0.1.0",
           })}
         </span>

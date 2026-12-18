@@ -4,18 +4,32 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
+import type { PendingHostKeyPrompt, SessionTarget } from "../types/session";
 
 interface SessionClosedEvent {
   sessionId: string;
   reason?: string | null;
 }
 
+type SshSpawnOutcome =
+  | { kind: "connected"; sessionId: string }
+  | {
+      kind: "hostKeyVerificationRequired";
+      hostPort: string;
+      algorithm: string;
+      fingerprintSha256: string;
+    };
+
 interface TerminalPaneProps {
+  tabId: string;
+  isActive: boolean;
+  target: SessionTarget;
   theme: "dark" | "high-contrast-dark";
-  onSessionReady: (sessionId: string, cols: number, rows: number) => void;
-  onDimensionsChange: (cols: number, rows: number) => void;
-  onSessionClosed: (reason?: string | null) => void;
-  onSessionError: (message: string) => void;
+  onSessionReady: (tabId: string, sessionId: string, cols: number, rows: number) => void;
+  onHostKeyRequired: (tabId: string, prompt: PendingHostKeyPrompt) => void;
+  onDimensionsChange: (tabId: string, cols: number, rows: number) => void;
+  onSessionClosed: (tabId: string, reason?: string | null) => void;
+  onSessionError: (tabId: string, message: string) => void;
 }
 
 function readTerminalThemeFromTokens() {
@@ -47,17 +61,21 @@ function attachWebglRenderer(term: Terminal, slot: { current: WebglAddon | null 
 }
 
 export function TerminalPane({
+  tabId,
+  isActive,
+  target,
   theme,
   onSessionReady,
+  onHostKeyRequired,
   onDimensionsChange,
   onSessionClosed,
   onSessionError,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
 
-  // Mount & PTY lifecycle effect (theme changes do NOT recreate the PTY session)
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -77,10 +95,13 @@ export function TerminalPane({
     termRef.current = term;
 
     const fitAddon = new FitAddon();
+    fitRef.current = fitAddon;
     term.loadAddon(fitAddon);
     term.open(el);
     attachWebglRenderer(term, webglRef);
-    fitAddon.fit();
+    if (el.clientWidth > 0 && el.clientHeight > 0) {
+      fitAddon.fit();
+    }
 
     let activeSessionId: string | null = null;
     let closedByBackend = false;
@@ -104,29 +125,76 @@ export function TerminalPane({
       closedByBackend = true;
       activeSessionId = null;
       if (!disposed) {
-        onSessionClosed(evt.reason);
+        onSessionClosed(tabId, evt.reason);
       }
     };
 
-    invoke<string>("spawn_local_session", {
-      cols: term.cols,
-      rows: term.rows,
-      onOutput: outputChannel,
-      onClosed: closedChannel,
-    })
-      .then((id) => {
-        if (disposed) {
-          void invoke("close_session", { sessionId: id });
-          return;
-        }
-        activeSessionId = id;
-        onSessionReady(id, term.cols, term.rows);
+    const cols = Math.max(40, term.cols || 120);
+    const rows = Math.max(12, term.rows || 32);
+
+    if (target.kind === "local") {
+      invoke<string>("spawn_local_session", {
+        cols,
+        rows,
+        onOutput: outputChannel,
+        onClosed: closedChannel,
       })
-      .catch((err: unknown) => {
-        if (!disposed) {
-          onSessionError(String(err));
-        }
-      });
+        .then((id) => {
+          if (disposed) {
+            void invoke("close_session", { sessionId: id });
+            return;
+          }
+          activeSessionId = id;
+          onSessionReady(tabId, id, cols, rows);
+        })
+        .catch((err: unknown) => {
+          if (!disposed) {
+            onSessionError(tabId, String(err));
+          }
+        });
+    } else {
+      const cfg = target.config;
+      invoke<SshSpawnOutcome>("spawn_ssh_session", {
+        payload: {
+          host: cfg.host,
+          port: cfg.port,
+          username: cfg.username,
+          authKind: cfg.authKind,
+          password: cfg.password ?? null,
+          privateKeyPath: cfg.privateKeyPath ?? null,
+          passphrase: cfg.passphrase ?? null,
+          environment: cfg.environment,
+          cols,
+          rows,
+          trustFingerprintSha256: cfg.trustFingerprintSha256 ?? null,
+        },
+        onOutput: outputChannel,
+        onClosed: closedChannel,
+      })
+        .then((outcome) => {
+          if (disposed) {
+            if (outcome.kind === "connected") {
+              void invoke("close_session", { sessionId: outcome.sessionId });
+            }
+            return;
+          }
+          if (outcome.kind === "connected") {
+            activeSessionId = outcome.sessionId;
+            onSessionReady(tabId, outcome.sessionId, cols, rows);
+          } else {
+            onHostKeyRequired(tabId, {
+              hostPort: outcome.hostPort,
+              algorithm: outcome.algorithm,
+              fingerprintSha256: outcome.fingerprintSha256,
+            });
+          }
+        })
+        .catch((err: unknown) => {
+          if (!disposed) {
+            onSessionError(tabId, String(err));
+          }
+        });
+    }
 
     const dataSub = term.onData((data) => {
       if (!activeSessionId) return;
@@ -135,14 +203,15 @@ export function TerminalPane({
         headers: { "x-session-id": activeSessionId },
       }).catch((err: unknown) => {
         if (!disposed) {
-          onSessionError(String(err));
+          onSessionError(tabId, String(err));
         }
       });
     });
 
     const observer = new ResizeObserver(() => {
+      if (!el.clientWidth || !el.clientHeight) return;
       fitAddon.fit();
-      onDimensionsChange(term.cols, term.rows);
+      onDimensionsChange(tabId, term.cols, term.rows);
       if (activeSessionId) {
         void invoke("resize_session", {
           sessionId: activeSessionId,
@@ -159,15 +228,30 @@ export function TerminalPane({
       dataSub.dispose();
       webglRef.current?.dispose();
       webglRef.current = null;
+      fitRef.current = null;
       termRef.current = null;
       if (activeSessionId && !closedByBackend) {
         void invoke("close_session", { sessionId: activeSessionId });
       }
       term.dispose();
     };
-  }, [onDimensionsChange, onSessionClosed, onSessionError, onSessionReady]);
+  }, [
+    onDimensionsChange,
+    onHostKeyRequired,
+    onSessionClosed,
+    onSessionError,
+    onSessionReady,
+    tabId,
+    target,
+  ]);
 
-  // Separate theme synchronization effect without recreating PTY session
+  useEffect(() => {
+    if (isActive && fitRef.current && termRef.current) {
+      fitRef.current.fit();
+      termRef.current.focus();
+    }
+  }, [isActive]);
+
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     const term = termRef.current;

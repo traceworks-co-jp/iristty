@@ -1,3 +1,4 @@
+use crate::session::{SessionTransport, TransportError};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -36,7 +37,6 @@ pub struct LocalPtyHandle {
 }
 
 impl LocalPtyHandle {
-    /// ローカルシェルを起動し、非ブロッキング書き込みハンドルとブロッキングReaderを返す
     pub fn spawn_default_shell(
         dims: TerminalDimensions,
     ) -> Result<(Self, Box<dyn Read + Send>), PtyError> {
@@ -73,7 +73,6 @@ impl LocalPtyHandle {
             .take_writer()
             .map_err(|e| PtyError::InitFailed(e.to_string()))?;
 
-        // セッション専用の順序保証付き書き込みキュー（UIスレッドやセッションMapロックをブロックしない）
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
         let writer_thread = std::thread::spawn(move || {
             while let Ok(chunk) = rx.recv() {
@@ -95,8 +94,7 @@ impl LocalPtyHandle {
         ))
     }
 
-    /// 書き込みワーカーへ非ブロッキングでキューイングする
-    pub fn write_bytes(&self, data: Vec<u8>) -> Result<(), PtyError> {
+    pub fn write_pty_bytes(&self, data: Vec<u8>) -> Result<(), PtyError> {
         let sender = {
             let guard = self
                 .write_tx
@@ -118,7 +116,7 @@ impl LocalPtyHandle {
         })
     }
 
-    pub fn resize(&self, dims: TerminalDimensions) -> Result<(), PtyError> {
+    pub fn resize_pty(&self, dims: TerminalDimensions) -> Result<(), PtyError> {
         let guard = self
             .master
             .lock()
@@ -136,8 +134,7 @@ impl LocalPtyHandle {
             .map_err(|e| PtyError::ResizeFailed(e.to_string()))
     }
 
-    /// 子プロセスを明示的に終了・wait回収し、パイプとスレッドをクリーンアップする
-    pub fn shutdown(&self) {
+    pub fn shutdown_pty(&self) {
         if let Ok(mut tx_guard) = self.write_tx.lock() {
             tx_guard.take();
         }
@@ -158,8 +155,32 @@ impl LocalPtyHandle {
     }
 }
 
+impl SessionTransport for LocalPtyHandle {
+    fn host_label(&self) -> &str {
+        "localhost"
+    }
+
+    fn environment_tag(&self) -> Option<&str> {
+        Some("local")
+    }
+
+    fn write_bytes(&self, data: Vec<u8>) -> Result<(), TransportError> {
+        self.write_pty_bytes(data)
+            .map_err(|e| TransportError::Io(e.to_string()))
+    }
+
+    fn resize(&self, dims: TerminalDimensions) -> Result<(), TransportError> {
+        self.resize_pty(dims)
+            .map_err(|e| TransportError::Io(e.to_string()))
+    }
+
+    fn shutdown(&self) {
+        self.shutdown_pty();
+    }
+}
+
 impl Drop for LocalPtyHandle {
     fn drop(&mut self) {
-        self.shutdown();
+        self.shutdown_pty();
     }
 }
