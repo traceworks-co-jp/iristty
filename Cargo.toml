@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/iristty-hooks",
+  "crates/iristty-core",
+  "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["TraceWorks Co., Ltd."]
+repository = "https://github.com/traceworks-co-jp/iristty"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["full"] }
+zeroize = { version = "1.8", features = ["derive"] }
+portable-pty = "0.8"

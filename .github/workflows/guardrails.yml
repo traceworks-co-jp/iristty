@@ -19,11 +19,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Run Gitleaks
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_CONFIG: .gitleaks.toml
+      - name: Install and Run Gitleaks CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="8.21.2"
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --config .gitleaks.toml --verbose --redact
 
       - name: Verify Open-Core Boundary (No Enterprise leakage in code)
         shell: bash
@@ -31,13 +34,13 @@ jobs:
           set -euo pipefail
           echo "Checking source directories for prohibited Enterprise coupling..."
 
-          # ドキュメント(REQUIREMENTS.md等)を除き、実装コード内にEnterprise依存やfeature分岐がないか検査
           SEARCH_DIRS=()
           [ -d "src" ] && SEARCH_DIRS+=("src")
           [ -d "src-tauri" ] && SEARCH_DIRS+=("src-tauri")
+          [ -d "crates" ] && SEARCH_DIRS+=("crates")
 
           if [ ${#SEARCH_DIRS[@]} -eq 0 ]; then
-            echo "No src/ or src-tauri/ directories yet. Skipping code boundary grep."
+            echo "No source directories yet. Skipping code boundary grep."
             exit 0
           fi
 
@@ -58,7 +61,6 @@ jobs:
             exit 0
           fi
 
-          # src/styles/tokens.css 以外での色コード直書き (#hex, rgb, hsl, oklch) を簡易ブロック
           VIOLATIONS=$(find src -type f \( -name "*.ts" -o -name "*.tsx" -o -name "*.css" \) \
             ! -path "src/styles/tokens.css" \
             -exec grep -HnE '#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(|\boklch\(' {} + || true)
