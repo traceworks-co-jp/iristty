@@ -1,0 +1,72 @@
+name: OSS Guardrails & Secret Scan
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  secret-and-boundary-check:
+    name: Secret Scan & OSS Boundary Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+      - name: Verify Open-Core Boundary (No Enterprise leakage in code)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Checking source directories for prohibited Enterprise coupling..."
+
+          # ドキュメント(REQUIREMENTS.md等)を除き、実装コード内にEnterprise依存やfeature分岐がないか検査
+          SEARCH_DIRS=()
+          [ -d "src" ] && SEARCH_DIRS+=("src")
+          [ -d "src-tauri" ] && SEARCH_DIRS+=("src-tauri")
+
+          if [ ${#SEARCH_DIRS[@]} -eq 0 ]; then
+            echo "No src/ or src-tauri/ directories yet. Skipping code boundary grep."
+            exit 0
+          fi
+
+          FORBIDDEN_PATTERN='iristty-enterprise|iristty_enterprise|feature\s*=\s*"enterprise"|verify_enterprise_license'
+          if grep -RInE "$FORBIDDEN_PATTERN" "${SEARCH_DIRS[@]}"; then
+            echo "::error::Enterprise-specific identifiers or feature flags detected in OSS core!"
+            exit 1
+          fi
+
+          echo "OSS boundary check passed."
+
+      - name: Verify Design Harness Raw Color Rule (IRIS-UI-001)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d "src" ]; then
+            echo "No src/ directory yet. Skipping UI color check."
+            exit 0
+          fi
+
+          # src/styles/tokens.css 以外での色コード直書き (#hex, rgb, hsl, oklch) を簡易ブロック
+          VIOLATIONS=$(find src -type f \( -name "*.ts" -o -name "*.tsx" -o -name "*.css" \) \
+            ! -path "src/styles/tokens.css" \
+            -exec grep -HnE '#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(|\boklch\(' {} + || true)
+
+          if [ -n "$VIOLATIONS" ]; then
+            echo "::error::Raw color literals found outside src/styles/tokens.css (Rule IRIS-UI-001):"
+            echo "$VIOLATIONS"
+            exit 1
+          fi
+
+          echo "Design harness color literal check passed."

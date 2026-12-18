@@ -1,0 +1,71 @@
+{
+  "$schema": "https://iristty.dev/schemas/design-rules.v1.json",
+  "version": "1.0.0",
+  "rules": [
+    {
+      "id": "IRIS-UI-001",
+      "name": "no-raw-color-literals",
+      "severity": "error",
+      "verification": "eslint-and-regex",
+      "description": "src/**/*.{ts,tsx,css} 内で #hex, rgb(), hsl(), oklch() の直書きを禁止する（tokens.css 生成物を除く）。",
+      "disallowedPatterns": [
+        "#[0-9a-fA-F]{3,8}\\b",
+        "\\brgba?\\(",
+        "\\bhsla?\\(",
+        "\\boklch\\("
+      ],
+      "allowlistFiles": [
+        "src/styles/tokens.css"
+      ]
+    },
+    {
+      "id": "IRIS-UI-002",
+      "name": "no-default-tailwind-palette",
+      "severity": "error",
+      "verification": "eslint",
+      "description": "Tailwind標準色クラス（bg-blue-*, text-gray-*, border-slate-* 等）の直接使用を禁止し、セマンティックトークンクラスのみ許可する。"
+    },
+    {
+      "id": "IRIS-UI-003",
+      "name": "strict-4px-spacing-scale",
+      "severity": "error",
+      "verification": "eslint",
+      "description": "余白は 0, 4, 8, 12, 16, 24, 32px（Tailwindの 0, 1, 2, 3, 4, 6, 8）に限定し、任意の数値指定（p-[5px] や gap-5, p-7 等）を禁止する。"
+    },
+    {
+      "id": "IRIS-UI-004",
+      "name": "single-primary-action-per-region",
+      "severity": "error",
+      "verification": "component-test-and-review",
+      "description": "同一の Modal, Drawer, Form, Toolbar セクション内に variant='primary' の Button を複数配置することを禁止する。"
+    },
+    {
+      "id": "IRIS-UI-005",
+      "name": "six-view-states-required",
+      "severity": "error",
+      "verification": "typecheck",
+      "description": "データ取得や一覧を伴う主要ビューは ViewState 型（'initial' | 'editing' | 'loading' | 'empty' | 'error' | 'ready'）を網羅し、empty と error には action（次の一手）を必須とする。"
+    },
+    {
+      "id": "IRIS-UI-006",
+      "name": "tabular-nums-for-metrics",
+      "severity": "warning",
+      "verification": "review-and-lint",
+      "description": "タイムスタンプ、ポート番号、ボーレート、転送進捗、カウンタ表示には tabular-nums クラスを適用する。"
+    },
+    {
+      "id": "IRIS-UI-007",
+      "name": "non-color-only-status",
+      "severity": "error",
+      "verification": "component-contract",
+      "description": "ステータスバッジ・環境警告・ポリシーロック表示は、色だけでなく icon または明示的な label テキストを必須プロパティとする。"
+    },
+    {
+      "id": "IRIS-UI-008",
+      "name": "no-hardcoded-ui-strings",
+      "severity": "warning",
+      "verification": "eslint",
+      "description": "ユーザー向け表示文言のJSX直書きを避け、react-i18next の翻訳キー（en / ja）経由で描画する。"
+    }
+  ]
+}
