@@ -1,5 +1,7 @@
+pub mod diagnostics;
 pub mod logger;
 pub mod pty;
+pub mod serial;
 pub mod session;
 pub mod ssh;
 

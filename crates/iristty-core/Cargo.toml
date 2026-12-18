@@ -13,6 +13,7 @@ russh.workspace = true
 russh-keys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serialport.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 vte.workspace = true

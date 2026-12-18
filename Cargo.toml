@@ -21,6 +21,7 @@ russh-keys = "0.46"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serialport = "4.5"
 thiserror = "2.0"
 tokio = { version = "1.40", features = ["full"] }
 vte = "0.13"

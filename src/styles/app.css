@@ -230,8 +230,12 @@ body,
   line-height: 1;
 }
 
-.tab-close-btn:hover {
+.tab-close-btn:hover:not(:disabled) {
   color: var(--iris-status-danger);
+}
+
+.tab-close-btn:active:not(:disabled) {
+  color: var(--iris-status-danger-active);
 }
 
 .btn {
@@ -254,7 +258,8 @@ body,
   outline-offset: 1px;
 }
 
-.btn:disabled {
+.btn:disabled,
+.tab-close-btn:disabled {
   opacity: 0.6;
   cursor: not-allowed;
 }
