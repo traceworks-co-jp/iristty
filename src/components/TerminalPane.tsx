@@ -5,56 +5,106 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 
+interface SessionClosedEvent {
+  sessionId: string;
+  reason?: string | null;
+}
+
 interface TerminalPaneProps {
+  theme: "dark" | "high-contrast-dark";
   onSessionReady: (sessionId: string, cols: number, rows: number) => void;
+  onDimensionsChange: (cols: number, rows: number) => void;
+  onSessionClosed: (reason?: string | null) => void;
   onSessionError: (message: string) => void;
 }
 
-export function TerminalPane({ onSessionReady, onSessionError }: TerminalPaneProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
+function readTerminalThemeFromTokens() {
+  const styles = getComputedStyle(document.documentElement);
+  return {
+    background: styles.getPropertyValue("--iris-surface-terminal").trim(),
+    foreground: styles.getPropertyValue("--iris-text-primary").trim(),
+    cursor: styles.getPropertyValue("--iris-accent-primary").trim(),
+    fontFamily: styles.getPropertyValue("--iris-font-mono").trim() || "monospace",
+  };
+}
 
+function attachWebglRenderer(term: Terminal, slot: { current: WebglAddon | null }) {
+  slot.current?.dispose();
+  slot.current = null;
+  try {
+    const webgl = new WebglAddon();
+    webgl.onContextLoss(() => {
+      webgl.dispose();
+      if (slot.current === webgl) {
+        slot.current = null;
+      }
+    });
+    term.loadAddon(webgl);
+    slot.current = webgl;
+  } catch {
+    // Fallback to standard renderer when WebGL2 is unavailable
+  }
+}
+
+export function TerminalPane({
+  theme,
+  onSessionReady,
+  onDimensionsChange,
+  onSessionClosed,
+  onSessionError,
+}: TerminalPaneProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const webglRef = useRef<WebglAddon | null>(null);
+
+  // Mount & PTY lifecycle effect (theme changes do NOT recreate the PTY session)
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
-    const styles = getComputedStyle(document.documentElement);
-    const bg = styles.getPropertyValue("--iris-surface-terminal").trim();
-    const fg = styles.getPropertyValue("--iris-text-primary").trim();
-    const cursor = styles.getPropertyValue("--iris-accent-primary").trim();
-
+    const tokenTheme = readTerminalThemeFromTokens();
     const term = new Terminal({
+      screenReaderMode: true,
       cursorBlink: true,
       fontSize: 13,
-      fontFamily: styles.getPropertyValue("--iris-font-mono").trim() || "monospace",
+      fontFamily: tokenTheme.fontFamily,
       theme: {
-        background: bg,
-        foreground: fg,
-        cursor: cursor,
+        background: tokenTheme.background,
+        foreground: tokenTheme.foreground,
+        cursor: tokenTheme.cursor,
       },
     });
+    termRef.current = term;
 
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(el);
-
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => webgl.dispose());
-      term.loadAddon(webgl);
-    } catch {
-      // Fallback to standard renderer when WebGL2 is unavailable
-    }
-
+    attachWebglRenderer(term, webglRef);
     fitAddon.fit();
 
     let activeSessionId: string | null = null;
+    let closedByBackend = false;
     let disposed = false;
     const encoder = new TextEncoder();
 
-    const outputChannel = new Channel<number[]>();
+    const outputChannel = new Channel<ArrayBuffer | Uint8Array | number[]>();
     outputChannel.onmessage = (chunk) => {
+      if (disposed) return;
+      const bytes =
+        chunk instanceof ArrayBuffer
+          ? new Uint8Array(chunk)
+          : chunk instanceof Uint8Array
+            ? chunk
+            : new Uint8Array(chunk);
+      term.write(bytes);
+    };
+
+    const closedChannel = new Channel<SessionClosedEvent>();
+    closedChannel.onmessage = (evt) => {
+      closedByBackend = true;
+      activeSessionId = null;
       if (!disposed) {
-        term.write(new Uint8Array(chunk));
+        onSessionClosed(evt.reason);
       }
     };
 
@@ -62,6 +112,7 @@ export function TerminalPane({ onSessionReady, onSessionError }: TerminalPanePro
       cols: term.cols,
       rows: term.rows,
       onOutput: outputChannel,
+      onClosed: closedChannel,
     })
       .then((id) => {
         if (disposed) {
@@ -72,29 +123,32 @@ export function TerminalPane({ onSessionReady, onSessionError }: TerminalPanePro
         onSessionReady(id, term.cols, term.rows);
       })
       .catch((err: unknown) => {
-        onSessionError(String(err));
+        if (!disposed) {
+          onSessionError(String(err));
+        }
       });
 
     const dataSub = term.onData((data) => {
       if (!activeSessionId) return;
-      const bytes = Array.from(encoder.encode(data));
-      void invoke("write_session_input", {
-        sessionId: activeSessionId,
-        data: bytes,
+      const rawBytes = encoder.encode(data);
+      void invoke("write_session_input", rawBytes, {
+        headers: { "x-session-id": activeSessionId },
       }).catch((err: unknown) => {
-        onSessionError(String(err));
+        if (!disposed) {
+          onSessionError(String(err));
+        }
       });
     });
 
     const observer = new ResizeObserver(() => {
       fitAddon.fit();
+      onDimensionsChange(term.cols, term.rows);
       if (activeSessionId) {
         void invoke("resize_session", {
           sessionId: activeSessionId,
           cols: term.cols,
           rows: term.rows,
         });
-        onSessionReady(activeSessionId, term.cols, term.rows);
       }
     });
     observer.observe(el);
@@ -103,12 +157,33 @@ export function TerminalPane({ onSessionReady, onSessionError }: TerminalPanePro
       disposed = true;
       observer.disconnect();
       dataSub.dispose();
-      if (activeSessionId) {
+      webglRef.current?.dispose();
+      webglRef.current = null;
+      termRef.current = null;
+      if (activeSessionId && !closedByBackend) {
         void invoke("close_session", { sessionId: activeSessionId });
       }
       term.dispose();
     };
-  }, [onSessionError, onSessionReady]);
+  }, [onDimensionsChange, onSessionClosed, onSessionError, onSessionReady]);
+
+  // Separate theme synchronization effect without recreating PTY session
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    const term = termRef.current;
+    if (!term) return;
+
+    const next = readTerminalThemeFromTokens();
+    term.options.theme = {
+      background: next.background,
+      foreground: next.foreground,
+      cursor: next.cursor,
+    };
+    if (webglRef.current) {
+      attachWebglRenderer(term, webglRef);
+    }
+    term.refresh(0, Math.max(0, term.rows - 1));
+  }, [theme]);
 
   return <div ref={containerRef} className="terminal-host" />;
 }

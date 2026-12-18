@@ -46,6 +46,20 @@ body,
   gap: var(--iris-space-2);
 }
 
+.confirm-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--iris-space-2);
+  padding-left: var(--iris-space-3);
+  border-left: 1px solid var(--iris-border-subtle);
+}
+
+.confirm-label {
+  font-size: var(--iris-text-xs-size);
+  color: var(--iris-status-warning);
+  font-weight: var(--iris-weight-medium);
+}
+
 .brand-title {
   font-weight: var(--iris-weight-semibold);
   font-size: var(--iris-text-md-size);
@@ -96,6 +110,10 @@ body,
   border: 1px solid var(--iris-border-subtle);
   border-radius: var(--iris-radius-sm);
   font-size: var(--iris-text-sm-size);
+}
+
+.search-input::placeholder {
+  color: var(--iris-text-muted);
 }
 
 .search-input:focus-visible {
@@ -160,7 +178,7 @@ body,
   padding: var(--iris-space-2) var(--iris-space-3);
   border-radius: var(--iris-radius-sm);
   font-size: var(--iris-text-sm-size);
-  font-weight: var(--iris-weight-medium);
+  font-weight: var(--iris-weight-semibold);
   cursor: pointer;
   border: 1px solid transparent;
 }
@@ -171,13 +189,13 @@ body,
 }
 
 .btn:disabled {
-  opacity: 0.55;
+  opacity: 0.6;
   cursor: not-allowed;
 }
 
 .btn-primary {
   background-color: var(--iris-accent-primary);
-  color: var(--iris-text-primary);
+  color: var(--iris-text-inverse);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -196,6 +214,29 @@ body,
 
 .btn-secondary:hover:not(:disabled) {
   background-color: var(--iris-surface-hover);
+}
+
+.btn-danger-outline {
+  background-color: var(--iris-surface-elevated);
+  color: var(--iris-status-danger);
+  border-color: var(--iris-status-danger);
+}
+
+.btn-danger-outline:hover:not(:disabled) {
+  background-color: var(--iris-status-danger-subtle);
+}
+
+.btn-danger {
+  background-color: var(--iris-status-danger);
+  color: var(--iris-text-inverse);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background-color: var(--iris-status-danger-hover);
+}
+
+.btn-danger:active:not(:disabled) {
+  background-color: var(--iris-status-danger-active);
 }
 
 .terminal-stage {

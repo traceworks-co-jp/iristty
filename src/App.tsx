@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useTranslation } from "react-i18next";
 import { TerminalPane } from "./components/TerminalPane";
 
 type ViewState = "initial" | "editing" | "loading" | "empty" | "error" | "ready";
@@ -11,9 +12,12 @@ interface RuntimeInfo {
 }
 
 export function App() {
+  const { t, i18n } = useTranslation();
   const [viewState, setViewState] = useState<ViewState>("loading");
   const [filterText, setFilterText] = useState("");
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [shellMounted, setShellMounted] = useState(true);
+  const [confirmingRestart, setConfirmingRestart] = useState(false);
   const [dims, setDims] = useState({ cols: 120, rows: 32 });
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
@@ -21,18 +25,51 @@ export function App() {
   const [reloadNonce, setReloadNonce] = useState(0);
 
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-  }, [theme]);
-
-  useEffect(() => {
     void invoke<RuntimeInfo>("get_runtime_info").then(setRuntime);
   }, []);
 
-  const handleSessionReady = useCallback((id: string, cols: number, rows: number) => {
-    setSessionId(id);
+  const matchesHostFilter = useCallback(
+    (query: string) => {
+      const normalized = query.trim().toLowerCase();
+      if (!normalized) return true;
+      const label = t("localPowershell").toLowerCase();
+      return "local powershell".includes(normalized) || label.includes(normalized);
+    },
+    [t]
+  );
+
+  const handleSessionReady = useCallback(
+    (id: string, cols: number, rows: number) => {
+      setSessionId(id);
+      setDims({ cols, rows });
+      setErrorMessage(null);
+      setFilterText((currentFilter) => {
+        if (currentFilter.trim().length > 0) {
+          setViewState(matchesHostFilter(currentFilter) ? "editing" : "empty");
+        } else {
+          setViewState("ready");
+        }
+        return currentFilter;
+      });
+    },
+    [matchesHostFilter]
+  );
+
+  const handleDimensionsChange = useCallback((cols: number, rows: number) => {
     setDims({ cols, rows });
-    setErrorMessage(null);
-    setViewState("ready");
+  }, []);
+
+  const handleSessionClosed = useCallback((reason?: string | null) => {
+    setSessionId(null);
+    setShellMounted(false);
+    setConfirmingRestart(false);
+    if (reason) {
+      setErrorMessage(reason);
+      setViewState("error");
+    } else {
+      setErrorMessage(null);
+      setViewState("initial");
+    }
   }, []);
 
   const handleSessionError = useCallback((message: string) => {
@@ -43,93 +80,132 @@ export function App() {
   const handleFilterChange = (value: string) => {
     setFilterText(value);
     if (!sessionId) return;
-    const matches = "local powershell".includes(value.trim().toLowerCase());
-    setViewState(value.trim().length > 0 ? (matches ? "editing" : "empty") : "ready");
+    if (value.trim().length === 0) {
+      setViewState("ready");
+    } else {
+      setViewState(matchesHostFilter(value) ? "editing" : "empty");
+    }
   };
 
-  const handleReconnect = () => {
-    setViewState("loading");
+  const startOrRestartShell = () => {
+    setConfirmingRestart(false);
+    setSessionId(null);
     setErrorMessage(null);
+    setViewState("loading");
+    setShellMounted(true);
     setReloadNonce((n) => n + 1);
+  };
+
+  const toggleLanguage = () => {
+    const next = i18n.language.startsWith("ja") ? "en" : "ja";
+    void i18n.changeLanguage(next);
   };
 
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-left">
-          <span className="brand-title">IrisTTY</span>
-          <span className="env-badge" aria-label="Environment Local">
+          <span className="brand-title">{t("brand")}</span>
+          <span className="env-badge" aria-label={t("envLocal")}>
             <span>●</span>
-            <span>LOCAL / PTY</span>
+            <span>{t("envLocal")}</span>
           </span>
         </div>
         <div className="topbar-right">
+          <button type="button" className="btn btn-secondary" onClick={toggleLanguage}>
+            {t("langToggle")}
+          </button>
           <button
             type="button"
             className="btn btn-secondary"
             onClick={() =>
-              setTheme((t) => (t === "dark" ? "high-contrast-dark" : "dark"))
+              setTheme((prev) => (prev === "dark" ? "high-contrast-dark" : "dark"))
             }
           >
-            {theme === "dark" ? "High Contrast: OFF" : "High Contrast: ON"}
+            {theme === "dark" ? t("highContrastOff") : t("highContrastOn")}
           </button>
-          {/* IRIS-UI-004: Single primary action in top region */}
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={viewState === "loading"}
-            onClick={handleReconnect}
-          >
-            {viewState === "loading" ? "Starting Shell..." : "Restart Local Shell"}
-          </button>
+
+          {/* シェル未起動時は単一 Primary アクション、稼働中の再起動は破壊的操作として分離・確認ステップ必須化 */}
+          {!sessionId ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={viewState === "loading"}
+              onClick={startOrRestartShell}
+            >
+              {viewState === "loading" ? t("startingShell") : t("openLocalShell")}
+            </button>
+          ) : confirmingRestart ? (
+            <div className="confirm-group" role="group" aria-label={t("confirmRestartPrompt")}>
+              <span className="confirm-label">{t("confirmRestartPrompt")}</span>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setConfirmingRestart(false)}
+              >
+                {t("cancel")}
+              </button>
+              <button type="button" className="btn btn-danger" onClick={startOrRestartShell}>
+                {t("confirmRestartAction")}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-danger-outline"
+              onClick={() => setConfirmingRestart(true)}
+            >
+              {t("restartShell")}
+            </button>
+          )}
         </div>
       </header>
 
       <div className="workspace">
-        <aside className="sidebar" aria-label="Session Inventory">
-          <span className="sidebar-section-label">Active & Saved Hosts</span>
+        <aside className="sidebar" aria-label={t("sidebarAria")}>
+          <span className="sidebar-section-label">{t("sidebarHeading")}</span>
           <input
             type="search"
             className="search-input"
-            placeholder="Filter hosts (Ctrl+K)..."
+            placeholder={t("filterPlaceholder")}
             value={filterText}
             onChange={(e) => handleFilterChange(e.target.value)}
           />
 
           {viewState === "initial" && (
             <div className="state-card">
-              <span>No active connection yet.</span>
-              <button type="button" className="btn btn-secondary" onClick={handleReconnect}>
-                Open Local Shell
+              <span>{t("stateInitial")}</span>
+              <button type="button" className="btn btn-primary" onClick={startOrRestartShell}>
+                {t("openLocalShell")}
               </button>
             </div>
           )}
 
           {viewState === "loading" && (
             <div className="state-card">
-              <span>Initializing ConPTY stream...</span>
+              <span>{t("stateLoading")}</span>
             </div>
           )}
 
           {viewState === "empty" && (
             <div className="state-card">
-              <span>No hosts match &ldquo;{filterText}&rdquo;.</span>
+              <span>{t("stateEmpty", { query: filterText })}</span>
               <button
                 type="button"
                 className="btn btn-secondary"
                 onClick={() => handleFilterChange("")}
               >
-                Clear Filter
+                {t("clearFilter")}
               </button>
             </div>
           )}
 
           {viewState === "error" && (
             <div className="state-card state-card-error" role="alert">
-              <strong>Session Error</strong>
-              <span>{errorMessage ?? "Unexpected PTY failure."}</span>
-              <button type="button" className="btn btn-secondary" onClick={handleReconnect}>
-                Retry Connection
+              <strong>{t("errorTitle")}</strong>
+              <span>{errorMessage ?? t("errorFallback")}</span>
+              <button type="button" className="btn btn-secondary" onClick={startOrRestartShell}>
+                {t("retryConnection")}
               </button>
             </div>
           )}
@@ -137,7 +213,7 @@ export function App() {
           {(viewState === "ready" || viewState === "editing") && sessionId && (
             <div className="session-list">
               <button type="button" className="session-item" data-active="true">
-                <span>Local PowerShell</span>
+                <span>{t("localPowershell")}</span>
                 <span className="tabular-nums">{sessionId}</span>
               </button>
             </div>
@@ -145,22 +221,34 @@ export function App() {
         </aside>
 
         <main className="terminal-stage">
-          <TerminalPane
-            key={reloadNonce}
-            onSessionReady={handleSessionReady}
-            onSessionError={handleSessionError}
-          />
+          {shellMounted && (
+            <TerminalPane
+              key={reloadNonce}
+              theme={theme}
+              onSessionReady={handleSessionReady}
+              onDimensionsChange={handleDimensionsChange}
+              onSessionClosed={handleSessionClosed}
+              onSessionError={handleSessionError}
+            />
+          )}
         </main>
       </div>
 
       <footer className="statusbar tabular-nums">
         <span>
           {runtime
-            ? `Mode: ${runtime.portableMode ? "PORTABLE" : "STANDARD"} (${runtime.dataDir})`
-            : "Mode: Detecting..."}
+            ? t("modeFormat", {
+                mode: runtime.portableMode ? t("modePortable") : t("modeStandard"),
+                dir: runtime.dataDir,
+              })
+            : t("modeDetecting")}
         </span>
         <span>
-          TTY {dims.cols}x{dims.rows} | v{runtime?.version ?? "0.1.0"}
+          {t("statusMetrics", {
+            cols: dims.cols,
+            rows: dims.rows,
+            version: runtime?.version ?? "0.1.0",
+          })}
         </span>
       </footer>
     </div>
