@@ -1,0 +1,25 @@
+title = "IrisTTY Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "iristty-license-private-key"
+description = "IrisTTY Enterprise License / Policy Signing Private Key"
+regex = '''(?i)IRISTTY[_-]?(ENT|ENTERPRISE|POLICY|LICENSE)?[_-]?(PRIV|PRIVATE|SIGNING|MASTER)[_-]?KEY\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{32,}["']?'''
+tags = ["key", "iristty", "enterprise"]
+
+[[rules]]
+id = "iristty-inline-openssh-private-key"
+description = "OpenSSH or Ed25519 Private Key Header"
+regex = '''-----BEGIN (OPENSSH|RSA|EC|DSA|PGP) PRIVATE KEY-----'''
+tags = ["key", "ssh"]
+
+[allowlist]
+description = "Allow documentation and design tokens"
+paths = [
+    '''DESIGN\.md$''',
+    '''REQUIREMENTS\.md$''',
+    '''design/tokens\.json$''',
+    '''design/rules\.json$''',
+]

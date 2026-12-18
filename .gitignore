@@ -1,0 +1,56 @@
+# Rust / Cargo / Tauri
+target/
+**/target/
+Cargo.lock
+# ※バイナリクレート確定後は Cargo.lock のみ追跡対象に戻しても構いません
+src-tauri/gen/Schemas/
+src-tauri/WixTools/
+*.msi
+*.exe
+*.dmg
+*.AppImage
+*.deb
+*.rpm
+
+# Node / Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+.eslintcache
+.tsbuildinfo
+
+# IrisTTY Runtime & Portable Data (絶対コミット禁止)
+portable_data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+*.cast
+
+# Secrets / Keys / Certificates / Licenses
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.cer
+*.crt
+*.lic
+*secret*
+!*secret*.md
+!*secret*.rs
+!*secret*.ts
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/extensions.json
+.idea/
