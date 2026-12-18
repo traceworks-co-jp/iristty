@@ -23,8 +23,10 @@ type SshSpawnOutcome =
 interface TerminalPaneProps {
   tabId: string;
   isActive: boolean;
+  hexMode: boolean;
   target: SessionTarget;
   theme: "dark" | "high-contrast-dark";
+  onSessionStarting: (tabId: string, close: () => Promise<void>) => void;
   onSessionReady: (tabId: string, sessionId: string, cols: number, rows: number) => void;
   onHostKeyRequired: (tabId: string, prompt: PendingHostKeyPrompt) => void;
   onDimensionsChange: (tabId: string, cols: number, rows: number) => void;
@@ -60,11 +62,29 @@ function attachWebglRenderer(term: Terminal, slot: { current: WebglAddon | null 
   }
 }
 
+function formatHexDump(bytes: Uint8Array): string {
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += 16) {
+    const slice = bytes.subarray(i, Math.min(i + 16, bytes.length));
+    const hex = Array.from(slice)
+      .map((b) => b.toString(16).padStart(2, "0").toUpperCase())
+      .join(" ");
+    const ascii = Array.from(slice)
+      .map((b) => (b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : "."))
+      .join("");
+    const offset = i.toString(16).padStart(8, "0").toUpperCase();
+    chunks.push(`${offset}  ${hex.padEnd(47, " ")}  |${ascii}|`);
+  }
+  return chunks.join("\r\n") + "\r\n";
+}
+
 export function TerminalPane({
   tabId,
   isActive,
+  hexMode,
   target,
   theme,
+  onSessionStarting,
   onSessionReady,
   onHostKeyRequired,
   onDimensionsChange,
@@ -75,6 +95,11 @@ export function TerminalPane({
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
+  const hexModeRef = useRef<boolean>(hexMode);
+
+  useEffect(() => {
+    hexModeRef.current = hexMode;
+  }, [hexMode]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -105,6 +130,7 @@ export function TerminalPane({
 
     let activeSessionId: string | null = null;
     let closedByBackend = false;
+    let closingRequested = false;
     let disposed = false;
     const encoder = new TextEncoder();
 
@@ -117,7 +143,11 @@ export function TerminalPane({
           : chunk instanceof Uint8Array
             ? chunk
             : new Uint8Array(chunk);
-      term.write(bytes);
+      if (hexModeRef.current) {
+        term.write(formatHexDump(bytes));
+      } else {
+        term.write(bytes);
+      }
     };
 
     const closedChannel = new Channel<SessionClosedEvent>();
@@ -132,72 +162,99 @@ export function TerminalPane({
     const cols = Math.max(40, term.cols || 120);
     const rows = Math.max(12, term.rows || 32);
 
-    if (target.kind === "local") {
-      invoke<string>("spawn_local_session", {
-        cols,
-        rows,
-        onOutput: outputChannel,
-        onClosed: closedChannel,
-      })
-        .then((id) => {
-          if (disposed) {
-            void invoke("close_session", { sessionId: id });
-            return;
+    const spawnSession = async (): Promise<SshSpawnOutcome | { kind: "failed" }> => {
+      try {
+        if (target.kind === "ssh") {
+          const cfg = target.config;
+          return await invoke<SshSpawnOutcome>("spawn_ssh_session", {
+            payload: {
+              host: cfg.host,
+              port: cfg.port,
+              username: cfg.username,
+              authKind: cfg.authKind,
+              password: cfg.password ?? null,
+              privateKeyPath: cfg.privateKeyPath ?? null,
+              passphrase: cfg.passphrase ?? null,
+              environment: cfg.environment,
+              cols,
+              rows,
+              trustFingerprintSha256: cfg.trustFingerprintSha256 ?? null,
+            },
+            onOutput: outputChannel,
+            onClosed: closedChannel,
+          });
+        }
+        const sessionId = await invoke<string>(
+          target.kind === "serial" ? "spawn_serial_session" : "spawn_local_session",
+          {
+            ...(target.kind === "serial"
+              ? { payload: target.config }
+              : { cols, rows }),
+            onOutput: outputChannel,
+            onClosed: closedChannel,
           }
-          activeSessionId = id;
-          onSessionReady(tabId, id, cols, rows);
-        })
-        .catch((err: unknown) => {
-          if (!disposed) {
-            onSessionError(tabId, String(err));
-          }
-        });
-    } else {
-      const cfg = target.config;
-      invoke<SshSpawnOutcome>("spawn_ssh_session", {
-        payload: {
-          host: cfg.host,
-          port: cfg.port,
-          username: cfg.username,
-          authKind: cfg.authKind,
-          password: cfg.password ?? null,
-          privateKeyPath: cfg.privateKeyPath ?? null,
-          passphrase: cfg.passphrase ?? null,
-          environment: cfg.environment,
-          cols,
-          rows,
-          trustFingerprintSha256: cfg.trustFingerprintSha256 ?? null,
-        },
-        onOutput: outputChannel,
-        onClosed: closedChannel,
-      })
-        .then((outcome) => {
-          if (disposed) {
+        );
+        return { kind: "connected", sessionId };
+      } catch (err: unknown) {
+        if (!disposed) {
+          onSessionError(tabId, String(err));
+        }
+        return { kind: "failed" };
+      }
+    };
+
+    const spawnedSession = spawnSession();
+    let closePromise: Promise<void> | null = null;
+    let closeFailed = false;
+    const closeSession = (retry = false): Promise<void> => {
+      closingRequested = true;
+      if (retry && closeFailed) {
+        closePromise = null;
+        closeFailed = false;
+      }
+      if (!closePromise) {
+        closePromise = spawnedSession
+          .then(async (outcome) => {
             if (outcome.kind === "connected") {
-              void invoke("close_session", { sessionId: outcome.sessionId });
+              await invoke("close_session", { sessionId: outcome.sessionId });
             }
-            return;
-          }
-          if (outcome.kind === "connected") {
-            activeSessionId = outcome.sessionId;
-            onSessionReady(tabId, outcome.sessionId, cols, rows);
-          } else {
-            onHostKeyRequired(tabId, {
-              hostPort: outcome.hostPort,
-              algorithm: outcome.algorithm,
-              fingerprintSha256: outcome.fingerprintSha256,
-            });
-          }
-        })
-        .catch((err: unknown) => {
-          if (!disposed) {
-            onSessionError(tabId, String(err));
-          }
+          })
+          .catch((err: unknown) => {
+            closeFailed = true;
+            throw err;
+          });
+      }
+      return closePromise;
+    };
+    const reportCloseError = (err: unknown) => {
+      void invoke("record_frontend_error", {
+        source: "terminal_cleanup",
+        message: String(err),
+        sessionId: activeSessionId,
+      }).catch((reportError: unknown) => console.error(reportError));
+    };
+    onSessionStarting(tabId, () => closeSession(true));
+
+    void spawnedSession.then((outcome) => {
+      if (disposed) {
+        void closeSession().catch(reportCloseError);
+        return;
+      }
+      if (outcome.kind === "connected") {
+        if (closedByBackend || closingRequested) return;
+        activeSessionId = outcome.sessionId;
+        onSessionReady(tabId, outcome.sessionId, cols, rows);
+      } else if (outcome.kind === "hostKeyVerificationRequired") {
+        onHostKeyRequired(tabId, {
+          hostPort: outcome.hostPort,
+          algorithm: outcome.algorithm,
+          fingerprintSha256: outcome.fingerprintSha256,
         });
-    }
+      }
+    });
 
     const dataSub = term.onData((data) => {
-      if (!activeSessionId) return;
+      if (!activeSessionId || closingRequested) return;
       const rawBytes = encoder.encode(data);
       void invoke("write_session_input", rawBytes, {
         headers: { "x-session-id": activeSessionId },
@@ -230,8 +287,8 @@ export function TerminalPane({
       webglRef.current = null;
       fitRef.current = null;
       termRef.current = null;
-      if (activeSessionId && !closedByBackend) {
-        void invoke("close_session", { sessionId: activeSessionId });
+      if (!closedByBackend) {
+        void closeSession().catch(reportCloseError);
       }
       term.dispose();
     };
@@ -241,6 +298,7 @@ export function TerminalPane({
     onSessionClosed,
     onSessionError,
     onSessionReady,
+    onSessionStarting,
     tabId,
     target,
   ]);

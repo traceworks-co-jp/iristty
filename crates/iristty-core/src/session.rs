@@ -30,4 +30,10 @@ pub trait SessionTransport: Send + Sync {
     fn write_bytes(&self, data: Vec<u8>) -> Result<(), TransportError>;
     fn resize(&self, dims: TerminalDimensions) -> Result<(), TransportError>;
     fn shutdown(&self);
+
+    /// Override when shutdown has worker completion or errors to propagate to the caller.
+    fn shutdown_and_wait(&self) -> Result<(), TransportError> {
+        self.shutdown();
+        Ok(())
+    }
 }

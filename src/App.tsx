@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { LogSearchDrawer } from "./components/LogSearchDrawer";
+import { SerialConnectModal } from "./components/SerialConnectModal";
 import { SshConnectModal } from "./components/SshConnectModal";
 import { TerminalPane } from "./components/TerminalPane";
 import type {
   EnvironmentTag,
   PendingHostKeyPrompt,
+  SerialConnectionDraft,
   SshConnectionDraft,
   TabDescriptor,
 } from "./types/session";
@@ -43,9 +45,15 @@ export function App() {
   const [activeTabId, setActiveTabId] = useState<string>(() => tabs[0]?.tabId ?? "");
   const [filterText, setFilterText] = useState("");
   const [sshModalOpen, setSshModalOpen] = useState(false);
+  const [serialModalOpen, setSerialModalOpen] = useState(false);
   const [logDrawerOpen, setLogDrawerOpen] = useState(false);
+  const [hexMode, setHexMode] = useState(false);
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
   const [theme, setTheme] = useState<"dark" | "high-contrast-dark">("dark");
+  const [bundleNotice, setBundleNotice] = useState<string | null>(null);
+  const sessionClosers = useRef(new Map<string, () => Promise<void>>());
+  const tabActions = useRef(new Set<string>());
+  const [pendingTabIds, setPendingTabIds] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     void invoke<RuntimeInfo>("get_runtime_info").then(setRuntime);
@@ -137,6 +145,37 @@ export function App() {
     );
   }, []);
 
+  const handleSessionStarting = useCallback((tabId: string, close: () => Promise<void>) => {
+    sessionClosers.current.set(tabId, close);
+  }, []);
+
+  const closeExistingSession = async (tab: TabDescriptor): Promise<boolean> => {
+    try {
+      const close = sessionClosers.current.get(tab.tabId);
+      if (close) {
+        await close();
+      } else if (tab.backendSessionId) {
+        await invoke("close_session", { sessionId: tab.backendSessionId });
+      }
+      return true;
+    } catch (err: unknown) {
+      handleSessionError(tab.tabId, t("sessionCloseFailed", { error: String(err) }));
+      return false;
+    }
+  };
+
+  const runTabAction = async (tabId: string, action: () => Promise<void>) => {
+    if (tabActions.current.has(tabId)) return;
+    tabActions.current.add(tabId);
+    setPendingTabIds(new Set(tabActions.current));
+    try {
+      await action();
+    } finally {
+      tabActions.current.delete(tabId);
+      setPendingTabIds(new Set(tabActions.current));
+    }
+  };
+
   const openNewLocalTab = () => {
     const newTab = createLocalTab(t("localPowershell"));
     setTabs((prev) => [...prev, newTab]);
@@ -162,8 +201,29 @@ export function App() {
     setActiveTabId(id);
   };
 
-  const trustHostKeyAndReconnect = (tab: TabDescriptor) => {
+  const openNewSerialTab = (draft: SerialConnectionDraft) => {
+    setSerialModalOpen(false);
+    const id = `tab-${nextTabCounter++}`;
+    const newTab: TabDescriptor = {
+      tabId: id,
+      title: `${draft.portName}@${draft.baudRate}`,
+      environment: draft.environment,
+      target: { kind: "serial", config: draft },
+      backendSessionId: null,
+      status: "connecting",
+      errorMessage: null,
+      pendingHostKey: null,
+      cols: 120,
+      rows: 32,
+    };
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(id);
+  };
+
+  const trustHostKeyAndReconnect = (tab: TabDescriptor) => runTabAction(tab.tabId, async () => {
     if (tab.target.kind !== "ssh" || !tab.pendingHostKey) return;
+    if (!(await closeExistingSession(tab))) return;
+    sessionClosers.current.delete(tab.tabId);
     const trustedConfig: SshConnectionDraft = {
       ...tab.target.config,
       trustFingerprintSha256: tab.pendingHostKey.fingerprintSha256,
@@ -174,6 +234,7 @@ export function App() {
           ? {
               ...item,
               target: { kind: "ssh", config: trustedConfig },
+              backendSessionId: null,
               status: "connecting",
               pendingHostKey: null,
               errorMessage: null,
@@ -181,13 +242,17 @@ export function App() {
           : item
       )
     );
-  };
+  });
 
-  const reconnectTab = (tab: TabDescriptor) => {
+  const reconnectTab = (tab: TabDescriptor) => runTabAction(tab.tabId, async () => {
+    if (!(await closeExistingSession(tab))) return;
+    sessionClosers.current.delete(tab.tabId);
     const freshTarget =
       tab.target.kind === "local"
         ? ({ kind: "local" } as const)
-        : ({ kind: "ssh", config: { ...tab.target.config } } as const);
+        : tab.target.kind === "serial"
+          ? ({ kind: "serial", config: { ...tab.target.config } } as const)
+          : ({ kind: "ssh", config: { ...tab.target.config } } as const);
     setTabs((prev) =>
       prev.map((item) =>
         item.tabId === tab.tabId
@@ -202,9 +267,12 @@ export function App() {
           : item
       )
     );
-  };
+  });
 
-  const closeTab = (tabId: string) => {
+  const closeTab = (tabId: string) => runTabAction(tabId, async () => {
+    const targetTab = tabs.find((item) => item.tabId === tabId);
+    if (!targetTab || !(await closeExistingSession(targetTab))) return;
+    sessionClosers.current.delete(tabId);
     setTabs((prev) => {
       const remaining = prev.filter((item) => item.tabId !== tabId);
       if (activeTabId === tabId) {
@@ -212,20 +280,28 @@ export function App() {
       }
       return remaining;
     });
-  };
+  });
 
-  const envBadgeLabel = (env: EnvironmentTag) => {
+  const envBadgeLabel = (env: EnvironmentTag, targetKind?: SessionTargetKind) => {
+    const prefix =
+      targetKind === "ssh"
+        ? " / SSH"
+        : targetKind === "serial"
+          ? " / SERIAL"
+          : "";
     switch (env) {
       case "production":
-        return t("envProduction");
+        return `${t("envProduction")}${prefix}`;
       case "staging":
-        return t("envStaging");
+        return `${t("envStaging")}${prefix}`;
       case "development":
-        return t("envDevelopment");
+        return `${t("envDevelopment")}${prefix}`;
       default:
         return t("envLocal");
     }
   };
+
+  type SessionTargetKind = TabDescriptor["target"]["kind"];
 
   const toggleLanguage = () => {
     const next = i18n.language.startsWith("ja") ? "en" : "ja";
@@ -241,16 +317,24 @@ export function App() {
             <span
               className="env-badge"
               data-env={activeTab.environment}
-              aria-label={envBadgeLabel(activeTab.environment)}
+              aria-label={envBadgeLabel(activeTab.environment, activeTab.target.kind)}
             >
               <span>{activeTab.environment === "production" ? "▲" : "●"}</span>
-              <span>{envBadgeLabel(activeTab.environment)}</span>
+              <span>{envBadgeLabel(activeTab.environment, activeTab.target.kind)}</span>
             </span>
           )}
         </div>
         <div className="topbar-right">
           <button type="button" className="btn btn-secondary" onClick={toggleLanguage}>
             {t("langToggle")}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            aria-pressed={hexMode}
+            onClick={() => setHexMode((prev) => !prev)}
+          >
+            {hexMode ? t("hexModeOn") : t("hexModeOff")}
           </button>
           <button
             type="button"
@@ -264,10 +348,23 @@ export function App() {
           <button type="button" className="btn btn-secondary" onClick={() => setLogDrawerOpen(true)}>
             {t("searchLogs")}
           </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => {
+              void invoke<{ bundleDir: string; eventCount: number }>("export_support_bundle")
+                .then((res) => setBundleNotice(res.bundleDir))
+                .catch((err: unknown) => setBundleNotice(String(err)));
+            }}
+          >
+            {t("exportBundle")}
+          </button>
           <button type="button" className="btn btn-secondary" onClick={openNewLocalTab}>
             {t("newLocalTab")}
           </button>
-          {/* IRIS-UI-004: Single primary action in top region */}
+          <button type="button" className="btn btn-secondary" onClick={() => setSerialModalOpen(true)}>
+            {t("newSerialConnection")}
+          </button>
           <button
             type="button"
             className="btn btn-primary"
@@ -292,10 +389,7 @@ export function App() {
           {tabs.length === 0 ? (
             <div className="state-card">
               <span>{t("stateInitial")}</span>
-              <button type="button" className="btn btn-secondary" onClick={() => setLogDrawerOpen(true)}>
-            {t("searchLogs")}
-          </button>
-          <button type="button" className="btn btn-secondary" onClick={openNewLocalTab}>
+              <button type="button" className="btn btn-secondary" onClick={openNewLocalTab}>
                 {t("newLocalTab")}
               </button>
             </div>
@@ -354,9 +448,10 @@ export function App() {
                   type="button"
                   className="tab-close-btn"
                   aria-label={t("closeTab")}
+                  disabled={pendingTabIds.has(tab.tabId)}
                   onClick={(e) => {
                     e.stopPropagation();
-                    closeTab(tab.tabId);
+                    void closeTab(tab.tabId);
                   }}
                 >
                   ×
@@ -373,6 +468,7 @@ export function App() {
                   key={tab.tabId}
                   className="terminal-pane-wrapper"
                   data-hidden={!isCurrent}
+                  aria-busy={pendingTabIds.has(tab.tabId)}
                 >
                   {tab.pendingHostKey ? (
                     <div className="state-card state-card-warning overlay-panel" role="alert">
@@ -394,14 +490,16 @@ export function App() {
                         <button
                           type="button"
                           className="btn btn-secondary"
-                          onClick={() => closeTab(tab.tabId)}
+                          disabled={pendingTabIds.has(tab.tabId)}
+                          onClick={() => void closeTab(tab.tabId)}
                         >
                           {t("cancel")}
                         </button>
                         <button
                           type="button"
                           className="btn btn-primary"
-                          onClick={() => trustHostKeyAndReconnect(tab)}
+                          disabled={pendingTabIds.has(tab.tabId)}
+                          onClick={() => void trustHostKeyAndReconnect(tab)}
                         >
                           {t("tofuTrustAction")}
                         </button>
@@ -415,14 +513,16 @@ export function App() {
                         <button
                           type="button"
                           className="btn btn-secondary"
-                          onClick={() => closeTab(tab.tabId)}
+                          disabled={pendingTabIds.has(tab.tabId)}
+                          onClick={() => void closeTab(tab.tabId)}
                         >
                           {t("closeTab")}
                         </button>
                         <button
                           type="button"
                           className="btn btn-primary"
-                          onClick={() => reconnectTab(tab)}
+                          disabled={pendingTabIds.has(tab.tabId)}
+                          onClick={() => void reconnectTab(tab)}
                         >
                           {t("retryConnection")}
                         </button>
@@ -435,14 +535,16 @@ export function App() {
                         <button
                           type="button"
                           className="btn btn-secondary"
-                          onClick={() => closeTab(tab.tabId)}
+                          disabled={pendingTabIds.has(tab.tabId)}
+                          onClick={() => void closeTab(tab.tabId)}
                         >
                           {t("closeTab")}
                         </button>
                         <button
                           type="button"
                           className="btn btn-primary"
-                          onClick={() => reconnectTab(tab)}
+                          disabled={pendingTabIds.has(tab.tabId)}
+                          onClick={() => void reconnectTab(tab)}
                         >
                           {t("retryConnection")}
                         </button>
@@ -452,8 +554,10 @@ export function App() {
                     <TerminalPane
                       tabId={tab.tabId}
                       isActive={isCurrent}
+                      hexMode={hexMode}
                       target={tab.target}
                       theme={theme}
+                      onSessionStarting={handleSessionStarting}
                       onSessionReady={handleSessionReady}
                       onHostKeyRequired={handleHostKeyRequired}
                       onDimensionsChange={handleDimensionsChange}
@@ -468,10 +572,17 @@ export function App() {
         </div>
       </div>
 
-{logDrawerOpen && (
+      {logDrawerOpen && (
         <LogSearchDrawer
           currentSessionId={activeTab?.backendSessionId ?? null}
           onClose={() => setLogDrawerOpen(false)}
+        />
+      )}
+
+      {serialModalOpen && (
+        <SerialConnectModal
+          onSubmit={openNewSerialTab}
+          onCancel={() => setSerialModalOpen(false)}
         />
       )}
 
@@ -482,6 +593,27 @@ export function App() {
         />
       )}
 
+      {bundleNotice && (
+        <div className="state-card" role="status">
+          <span>{bundleNotice}</span>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                void invoke("open_support_bundle_dir", { bundleDir: bundleNotice }).catch(
+                  (err: unknown) => setBundleNotice(String(err))
+                );
+              }}
+            >
+              {t("openInExplorer")}
+            </button>
+            <button type="button" className="btn btn-secondary" onClick={() => setBundleNotice(null)}>
+              {t("close")}
+            </button>
+          </div>
+        </div>
+      )}
       <footer className="statusbar tabular-nums">
         <span>
           {runtime
