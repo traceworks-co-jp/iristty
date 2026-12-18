@@ -1,4 +1,6 @@
 pub mod pty;
+pub mod session;
+pub mod ssh;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
