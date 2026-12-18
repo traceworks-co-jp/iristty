@@ -1,5 +1,6 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use iristty_core::logger::{LogSearchHit, LoggedSessionSummary, SessionLogStream, StructuredLogger};
 use iristty_core::pty::{LocalPtyHandle, TerminalDimensions};
 use iristty_core::session::{SessionTransport, TransportError};
 use iristty_core::ssh::{SshAuthMethod, SshConnectRequest, SshSessionHandle};
@@ -19,6 +20,7 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 struct AppState {
     sessions: Mutex<HashMap<String, Arc<dyn SessionTransport>>>,
     guardrail_hook: Arc<dyn SessionGuardrailHook>,
+    logger: Arc<StructuredLogger>,
     portable_mode: bool,
     data_dir: PathBuf,
 }
@@ -44,7 +46,7 @@ struct SshConnectPayload {
     host: String,
     port: u16,
     username: String,
-    auth_kind: String, // "password" | "privateKey"
+    auth_kind: String,
     password: Option<String>,
     private_key_path: Option<String>,
     passphrase: Option<String>,
@@ -96,6 +98,30 @@ fn get_runtime_info(state: State<'_, AppState>) -> RuntimeInfo {
 }
 
 #[tauri::command]
+fn list_logged_sessions(
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<LoggedSessionSummary>, String> {
+    state
+        .logger
+        .list_sessions(limit.unwrap_or(50))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn search_session_logs(
+    query: String,
+    session_id: Option<String>,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<LogSearchHit>, String> {
+    state
+        .logger
+        .search_lines(&query, session_id.as_deref(), limit.unwrap_or(100))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn spawn_local_session(
     cols: u16,
     rows: u16,
@@ -118,8 +144,11 @@ fn spawn_local_session(
         map.insert(session_id.clone(), Arc::clone(&shared_handle));
     }
 
+    let logger_arc = Arc::clone(&state.logger);
     let reader_session_id = session_id.clone();
     std::thread::spawn(move || {
+        let mut log_stream =
+            SessionLogStream::new(reader_session_id.clone(), "localhost", "local", logger_arc);
         let mut buf = [0u8; 8192];
         let mut end_reason: Option<String> = None;
 
@@ -127,7 +156,9 @@ fn spawn_local_session(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if on_output.send(Response::new(buf[..n].to_vec())).is_err() {
+                    let chunk = &buf[..n];
+                    log_stream.ingest_bytes(chunk);
+                    if on_output.send(Response::new(chunk.to_vec())).is_err() {
                         break;
                     }
                 }
@@ -137,6 +168,8 @@ fn spawn_local_session(
                 }
             }
         }
+
+        log_stream.finish();
 
         let removed = {
             let app_state = app.state::<AppState>();
@@ -199,6 +232,19 @@ async fn spawn_ssh_session(
     let known_hosts_path = state.data_dir.join("known_hosts.json");
     let closed_session_id = session_id.clone();
     let app_for_close = app.clone();
+    let host_label = format!("{}@{}:{}", payload.username.trim(), payload.host.trim(), payload.port);
+    let env_label = payload
+        .environment
+        .clone()
+        .unwrap_or_else(|| "development".to_string());
+    let log_stream = Arc::new(Mutex::new(SessionLogStream::new(
+        session_id.clone(),
+        &host_label,
+        &env_label,
+        Arc::clone(&state.logger),
+    )));
+    let stream_for_output = Arc::clone(&log_stream);
+    let stream_for_close = Arc::clone(&log_stream);
 
     let connect_req = SshConnectRequest {
         host: payload.host,
@@ -216,8 +262,16 @@ async fn spawn_ssh_session(
 
     let handle_result = SshSessionHandle::connect_and_spawn(
         connect_req,
-        move |bytes| on_output.send(Response::new(bytes)).is_ok(),
+        move |bytes| {
+            if let Ok(mut guard) = stream_for_output.lock() {
+                guard.ingest_bytes(&bytes);
+            }
+            on_output.send(Response::new(bytes)).is_ok()
+        },
         move |reason| {
+            if let Ok(mut guard) = stream_for_close.lock() {
+                guard.finish();
+            }
             let removed = {
                 let app_state = app_for_close.state::<AppState>();
                 let res = if let Ok(mut map) = app_state.sessions.lock() {
@@ -347,16 +401,24 @@ async fn close_session(session_id: String, state: State<'_, AppState>) -> Result
 
 fn main() {
     let (portable_mode, data_dir) = resolve_data_dir();
+    let audit_hook = Arc::new(iristty_hooks::DefaultOssHooks);
+    let logger = Arc::new(
+        StructuredLogger::open(&data_dir.join("session_logs.db"), audit_hook)
+            .expect("failed to initialize StructuredLogger"),
+    );
 
     tauri::Builder::default()
         .manage(AppState {
             sessions: Mutex::new(HashMap::new()),
             guardrail_hook: Arc::new(DefaultOssHooks),
+            logger,
             portable_mode,
             data_dir,
         })
         .invoke_handler(tauri::generate_handler![
             get_runtime_info,
+            list_logged_sessions,
+            search_session_logs,
             spawn_local_session,
             spawn_ssh_session,
             write_session_input,
@@ -366,4 +428,3 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running IrisTTY desktop application");
 }
-

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
+import { LogSearchDrawer } from "./components/LogSearchDrawer";
 import { SshConnectModal } from "./components/SshConnectModal";
 import { TerminalPane } from "./components/TerminalPane";
 import type {
@@ -42,6 +43,7 @@ export function App() {
   const [activeTabId, setActiveTabId] = useState<string>(() => tabs[0]?.tabId ?? "");
   const [filterText, setFilterText] = useState("");
   const [sshModalOpen, setSshModalOpen] = useState(false);
+  const [logDrawerOpen, setLogDrawerOpen] = useState(false);
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
   const [theme, setTheme] = useState<"dark" | "high-contrast-dark">("dark");
 
@@ -259,6 +261,9 @@ export function App() {
           >
             {theme === "dark" ? t("highContrastOff") : t("highContrastOn")}
           </button>
+          <button type="button" className="btn btn-secondary" onClick={() => setLogDrawerOpen(true)}>
+            {t("searchLogs")}
+          </button>
           <button type="button" className="btn btn-secondary" onClick={openNewLocalTab}>
             {t("newLocalTab")}
           </button>
@@ -287,7 +292,10 @@ export function App() {
           {tabs.length === 0 ? (
             <div className="state-card">
               <span>{t("stateInitial")}</span>
-              <button type="button" className="btn btn-secondary" onClick={openNewLocalTab}>
+              <button type="button" className="btn btn-secondary" onClick={() => setLogDrawerOpen(true)}>
+            {t("searchLogs")}
+          </button>
+          <button type="button" className="btn btn-secondary" onClick={openNewLocalTab}>
                 {t("newLocalTab")}
               </button>
             </div>
@@ -460,6 +468,13 @@ export function App() {
         </div>
       </div>
 
+{logDrawerOpen && (
+        <LogSearchDrawer
+          currentSessionId={activeTab?.backendSessionId ?? null}
+          onClose={() => setLogDrawerOpen(false)}
+        />
+      )}
+
       {sshModalOpen && (
         <SshConnectModal
           onSubmit={openNewSshTab}
@@ -488,3 +503,4 @@ export function App() {
     </div>
   );
 }
+
