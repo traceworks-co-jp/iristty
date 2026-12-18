@@ -1,0 +1,18 @@
+pub mod pty;
+
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct SecretBuffer {
+    bytes: Vec<u8>,
+}
+
+impl SecretBuffer {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+
+    pub fn expose(&self) -> &[u8] {
+        &self.bytes
+    }
+}
