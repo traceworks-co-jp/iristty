@@ -13,6 +13,8 @@ export interface SshConnectionDraft {
   passphrase?: string;
   environment: EnvironmentTag;
   trustFingerprintSha256?: string;
+  cols?: number;
+  rows?: number;
 }
 
 export interface SerialConnectionDraft {
@@ -47,4 +49,48 @@ export interface TabDescriptor {
   pendingHostKey: PendingHostKeyPrompt | null;
   cols: number;
   rows: number;
+  profileId?: string;
+}
+
+export type ConnectionProfileSettings =
+  | {
+      kind: "ssh";
+      host: string;
+      port: number;
+      username: string;
+      authKind: SshConnectionDraft["authKind"];
+      privateKeyPath: string | null;
+      trustFingerprintSha256: string | null;
+      cols: number;
+      rows: number;
+    }
+  | {
+      kind: "serial";
+      portName: string;
+      baudRate: number;
+      dataBits: number;
+      parity: SerialParity;
+      stopBits: number;
+      flowControl: SerialFlowControl;
+    };
+
+export type ConnectionProfile = ConnectionProfileSettings & {
+  id: string;
+  name: string;
+  environment: EnvironmentTag;
+  createdAtMs: number;
+  updatedAtMs: number;
+  lastUsedAtMs: number | null;
+};
+
+// Explicit settings only: never spread an SSH draft containing credentials into this input.
+export type ConnectionProfileInput = ConnectionProfileSettings & {
+  id?: string;
+  name: string;
+  environment: EnvironmentTag;
+};
+
+export interface ConnectionProfilesDocument {
+  schemaVersion: 1;
+  profiles: ConnectionProfile[];
 }

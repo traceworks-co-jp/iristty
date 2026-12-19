@@ -1,7 +1,10 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
+import { ConnectionProfilePicker } from "./ConnectionProfilePicker";
 import type {
+  ConnectionProfile,
+  ConnectionProfileInput,
   EnvironmentTag,
   SerialConnectionDraft,
   SerialFlowControl,
@@ -16,7 +19,7 @@ interface SerialPortInfo {
 }
 
 interface SerialConnectModalProps {
-  onSubmit: (draft: SerialConnectionDraft) => void;
+  onSubmit: (draft: SerialConnectionDraft, profileId?: string) => void;
   onCancel: () => void;
 }
 
@@ -34,16 +37,24 @@ export function SerialConnectModal({ onSubmit, onCancel }: SerialConnectModalPro
   const [flowControl, setFlowControl] = useState<SerialFlowControl>("none");
   const [environment, setEnvironment] = useState<EnvironmentTag>("development");
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [profileId, setProfileId] = useState<string | undefined>();
+  const [profileBusy, setProfileBusy] = useState(true);
+  const [portsLoading, setPortsLoading] = useState(false);
+  const [portsError, setPortsError] = useState<string | null>(null);
 
   const refreshPorts = useCallback(async () => {
+    setPortsLoading(true);
+    setPortsError(null);
     try {
       const list = await invoke<SerialPortInfo[]>("list_serial_ports");
       setPorts(list);
       if (list.length > 0) {
         setSelectedPort((prev) => prev || list[0].portName);
       }
-    } catch {
-      setPorts([]);
+    } catch (err: unknown) {
+      setPortsError(String(err));
+    } finally {
+      setPortsLoading(false);
     }
   }, []);
 
@@ -51,23 +62,54 @@ export function SerialConnectModal({ onSubmit, onCancel }: SerialConnectModalPro
     void refreshPorts();
   }, [refreshPorts]);
 
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
+  const readDraft = (): SerialConnectionDraft | null => {
     const portName = (manualPort.trim() || selectedPort.trim());
     if (!portName) {
       setValidationError(t("serialValidationRequired"));
-      return;
+      return null;
+    }
+    const parsedBaud = Number(baudRate);
+    if (!Number.isInteger(parsedBaud) || parsedBaud < 1 || parsedBaud > 4294967295) {
+      setValidationError(t("serialValidationBaud"));
+      return null;
     }
     setValidationError(null);
-    onSubmit({
+    return {
       portName,
-      baudRate: Number(baudRate) || 115200,
-      dataBits: Number(dataBits) || 8,
+      baudRate: parsedBaud,
+      dataBits: Number(dataBits),
       parity,
-      stopBits: Number(stopBits) || 1,
+      stopBits: Number(stopBits),
       flowControl,
       environment,
-    });
+    };
+  };
+
+  const selectProfile = (profile: ConnectionProfile | null) => {
+    if (profile && profile.kind !== "serial") return;
+    setProfileId(profile?.id);
+    setSelectedPort(profile?.portName ?? ports[0]?.portName ?? "");
+    setManualPort("");
+    setBaudRate(String(profile?.baudRate ?? 115200));
+    setDataBits(String(profile?.dataBits ?? 8));
+    setParity(profile?.parity ?? "none");
+    setStopBits(String(profile?.stopBits ?? 1));
+    setFlowControl(profile?.flowControl ?? "none");
+    setEnvironment(profile?.environment ?? "development");
+    setValidationError(null);
+  };
+
+  const createProfileInput = (metadata: { id?: string; name: string }): ConnectionProfileInput | null => {
+    const draft = readDraft();
+    if (!draft) return null;
+    return { ...metadata, ...draft, kind: "serial" };
+  };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (profileBusy || portsLoading) return;
+    const draft = readDraft();
+    if (draft) onSubmit(draft, profileId);
   };
 
   return (
@@ -77,10 +119,22 @@ export function SerialConnectModal({ onSubmit, onCancel }: SerialConnectModalPro
           <h2 id="serial-modal-title" className="modal-title">
             {t("serialModalTitle")}
           </h2>
-          <button type="button" className="btn btn-secondary" onClick={() => void refreshPorts()}>
+          <button type="button" className="btn btn-secondary" disabled={portsLoading || profileBusy} onClick={() => void refreshPorts()}>
             {t("serialRefreshPorts")}
           </button>
         </div>
+        <ConnectionProfilePicker
+          kind="serial"
+          createInput={createProfileInput}
+          onSelect={selectProfile}
+          onSaved={(profile) => setProfileId(profile.id)}
+          onBusyChange={setProfileBusy}
+        />
+        {portsError && (
+          <div className="state-card state-card-error" role="alert">
+            <span>{t("serialPortsFailed", { error: portsError })}</span>
+          </div>
+        )}
 
         {validationError && (
           <div className="state-card state-card-error" role="alert">
@@ -89,14 +143,21 @@ export function SerialConnectModal({ onSubmit, onCancel }: SerialConnectModalPro
         )}
 
         <div className="form-grid">
-          {ports.length > 0 ? (
+          {(ports.length > 0 || selectedPort) ? (
             <label className="field-group">
               <span className="field-label">{t("serialPortLabel")}</span>
               <select
                 className="field-select"
                 value={selectedPort}
-                onChange={(e) => setSelectedPort(e.target.value)}
+                disabled={portsLoading}
+                onChange={(e) => {
+                  setSelectedPort(e.target.value);
+                  setManualPort("");
+                }}
               >
+                {selectedPort && !ports.some((port) => port.portName === selectedPort) && (
+                  <option value={selectedPort}>{t("serialPortUnavailable", { port: selectedPort })}</option>
+                )}
                 {ports.map((p) => (
                   <option key={p.portName} value={p.portName}>
                     {p.portName} ({p.portType}
@@ -108,6 +169,11 @@ export function SerialConnectModal({ onSubmit, onCancel }: SerialConnectModalPro
           ) : (
             <div className="state-card">
               <span>{t("serialNoPorts")}</span>
+            </div>
+          )}
+          {selectedPort && !portsLoading && !ports.some((port) => port.portName === selectedPort) && (
+            <div className="state-card">
+              <span>{t("serialProfilePortMissing", { port: selectedPort })}</span>
             </div>
           )}
 
@@ -129,6 +195,7 @@ export function SerialConnectModal({ onSubmit, onCancel }: SerialConnectModalPro
                 value={baudRate}
                 onChange={(e) => setBaudRate(e.target.value)}
               >
+                {!BAUD_RATES.includes(Number(baudRate)) && <option value={baudRate}>{baudRate}</option>}
                 {BAUD_RATES.map((b) => (
                   <option key={b} value={b}>
                     {b}
@@ -175,6 +242,8 @@ export function SerialConnectModal({ onSubmit, onCancel }: SerialConnectModalPro
               >
                 <option value="8">8</option>
                 <option value="7">7</option>
+                <option value="6">6</option>
+                <option value="5">5</option>
               </select>
             </label>
             <label className="field-group">
@@ -197,6 +266,7 @@ export function SerialConnectModal({ onSubmit, onCancel }: SerialConnectModalPro
               value={environment}
               onChange={(e) => setEnvironment(e.target.value as EnvironmentTag)}
             >
+              <option value="local">{t("profileEnvironmentLocal")}</option>
               <option value="development">{t("sshEnvDevelopment")}</option>
               <option value="staging">{t("sshEnvStaging")}</option>
               <option value="production">{t("sshEnvProduction")}</option>
@@ -205,10 +275,10 @@ export function SerialConnectModal({ onSubmit, onCancel }: SerialConnectModalPro
         </div>
 
         <div className="modal-actions">
-          <button type="button" className="btn btn-secondary" onClick={onCancel}>
+          <button type="button" className="btn btn-secondary" disabled={profileBusy} onClick={onCancel}>
             {t("cancel")}
           </button>
-          <button type="submit" className="btn btn-primary">
+          <button type="submit" className="btn btn-primary" disabled={profileBusy || portsLoading}>
             {t("serialConnectAction")}
           </button>
         </div>

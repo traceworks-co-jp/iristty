@@ -46,6 +46,29 @@ impl KnownHostsStore {
     }
 }
 
+/// Read a previously confirmed host key without treating a corrupt trust store as empty.
+pub fn confirmed_host_fingerprint(
+    path: &Path,
+    host: &str,
+    port: u16,
+) -> Result<Option<String>, TransportError> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(TransportError::Io(format!(
+                "failed to read known_hosts: {err}"
+            )))
+        }
+    };
+    let store: KnownHostsStore = serde_json::from_slice(&bytes)
+        .map_err(|err| TransportError::Io(format!("failed to parse known_hosts: {err}")))?;
+    Ok(store
+        .hosts
+        .get(&format!("{}:{port}", host.trim()))
+        .map(|entry| entry.fingerprint_sha256.clone()))
+}
+
 pub enum SshAuthMethod {
     Password(Zeroizing<String>),
     PrivateKeyFile {
@@ -393,4 +416,3 @@ impl Drop for SshSessionHandle {
         self.shutdown();
     }
 }
-

@@ -1,5 +1,6 @@
 pub mod diagnostics;
 pub mod logger;
+pub mod profiles;
 pub mod pty;
 pub mod serial;
 pub mod session;

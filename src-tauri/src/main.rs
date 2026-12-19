@@ -4,6 +4,9 @@ use iristty_core::diagnostics::{DiagnosticLogger, ErrorDetails, LogLevel, Suppor
 use iristty_core::logger::{
     LogSearchHit, LoggedSessionSummary, SessionLogStream, StructuredLogger,
 };
+use iristty_core::profiles::{
+    ConnectionProfile, ConnectionProfileInput, ConnectionProfileStore, ProfileError,
+};
 use iristty_core::pty::{LocalPtyHandle, TerminalDimensions};
 use iristty_core::serial::{
     list_available_ports, SerialConnectRequest, SerialFlowControl, SerialParity, SerialPortInfo,
@@ -33,6 +36,7 @@ struct AppState {
     guardrail_hook: Arc<dyn SessionGuardrailHook>,
     logger: Arc<StructuredLogger>,
     diagnostics: Arc<DiagnosticLogger>,
+    profiles: ConnectionProfileStore,
     portable_mode: bool,
     data_dir: PathBuf,
 }
@@ -357,6 +361,96 @@ fn record_frontend_error(
 #[tauri::command]
 fn list_serial_ports() -> Result<Vec<SerialPortInfo>, String> {
     list_available_ports().map_err(|e| e.to_string())
+}
+
+fn profile_error(state: &AppState, error: ProfileError) -> String {
+    state.diagnostics.record(
+        LogLevel::Error,
+        "iristty_core::profiles",
+        if matches!(error, ProfileError::Load(_)) {
+            "profile.load.failed"
+        } else {
+            "profile.operation.failed"
+        },
+        None,
+        None,
+        &error.to_string(),
+        Some(ErrorDetails {
+            category: "profile_storage".to_string(),
+            code: "PROFILE_STORAGE_ERROR".to_string(),
+            os_code: None,
+            kind: "ProfileError".to_string(),
+            retryable: true,
+        }),
+        json!({}),
+    );
+    error.to_string()
+}
+
+fn record_profile_saved(state: &AppState, profile: &ConnectionProfile, action: &str) {
+    state.diagnostics.record(
+        LogLevel::Info,
+        "iristty_core::profiles",
+        "profile.saved",
+        None,
+        None,
+        "Connection profile saved without credentials",
+        None,
+        json!({ "profile_id": profile.id, "kind": profile.connection.kind(), "action": action }),
+    );
+}
+
+#[tauri::command]
+fn list_connection_profiles(state: State<'_, AppState>) -> Result<Vec<ConnectionProfile>, String> {
+    state
+        .profiles
+        .list()
+        .map_err(|err| profile_error(&state, err))
+}
+
+#[tauri::command]
+fn upsert_connection_profile(
+    profile: ConnectionProfileInput,
+    state: State<'_, AppState>,
+) -> Result<ConnectionProfile, String> {
+    let saved = state
+        .profiles
+        .upsert(profile)
+        .map_err(|err| profile_error(&state, err))?;
+    record_profile_saved(&state, &saved, "upsert");
+    Ok(saved)
+}
+
+#[tauri::command]
+fn delete_connection_profile(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .profiles
+        .delete(&id)
+        .map_err(|err| profile_error(&state, err))?;
+    state.diagnostics.record(
+        LogLevel::Info,
+        "iristty_core::profiles",
+        "profile.deleted",
+        None,
+        None,
+        "Connection profile deleted",
+        None,
+        json!({ "profile_id": id }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn touch_connection_profile(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<ConnectionProfile, String> {
+    let saved = state
+        .profiles
+        .touch(&id)
+        .map_err(|err| profile_error(&state, err))?;
+    record_profile_saved(&state, &saved, "touch");
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -1022,6 +1116,7 @@ fn main() {
             guardrail_hook: Arc::new(DefaultOssHooks),
             logger,
             diagnostics,
+            profiles: ConnectionProfileStore::new(&data_dir),
             portable_mode,
             data_dir,
         })
@@ -1031,6 +1126,10 @@ fn main() {
             open_support_bundle_dir,
             record_frontend_error,
             list_serial_ports,
+            list_connection_profiles,
+            upsert_connection_profile,
+            delete_connection_profile,
+            touch_connection_profile,
             list_logged_sessions,
             search_session_logs,
             spawn_local_session,
@@ -1075,6 +1174,7 @@ mod tests {
                     .unwrap(),
                 ),
                 diagnostics: Arc::new(DiagnosticLogger::open(&path, "test", true).unwrap()),
+                profiles: ConnectionProfileStore::new(&path),
                 portable_mode: true,
                 data_dir: path.clone(),
             };
