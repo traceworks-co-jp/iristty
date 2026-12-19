@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod guardrails;
+
 use iristty_core::diagnostics::{DiagnosticLogger, ErrorDetails, LogLevel, SupportBundleResult};
 use iristty_core::logger::{
     LogSearchHit, LoggedSessionSummary, SessionLogStream, StructuredLogger,
@@ -14,7 +16,7 @@ use iristty_core::serial::{
 };
 use iristty_core::session::{SessionTransport, TransportError};
 use iristty_core::ssh::{SshAuthMethod, SshConnectRequest, SshSessionHandle};
-use iristty_hooks::{DefaultOssHooks, GuardrailDecision, SessionGuardrailHook};
+use iristty_hooks::{DefaultOssHooks, SessionGuardrailHook};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -33,6 +35,7 @@ type SerialPortGate = Arc<Mutex<()>>;
 struct AppState {
     sessions: Mutex<HashMap<String, Arc<dyn SessionTransport>>>,
     serial_ports: Mutex<HashMap<String, SerialPortGate>>,
+    guarded_inputs: Mutex<HashMap<String, guardrails::GuardedInput>>,
     guardrail_hook: Arc<dyn SessionGuardrailHook>,
     logger: Arc<StructuredLogger>,
     diagnostics: Arc<DiagnosticLogger>,
@@ -116,6 +119,11 @@ fn shutdown_registered_session(
         .sessions
         .lock()
         .map_err(|_| "session map lock poisoned".to_string())?
+        .remove(session_id);
+    state
+        .guarded_inputs
+        .lock()
+        .map_err(|_| "input guard lock poisoned".to_string())?
         .remove(session_id);
     state.diagnostics.record(
         LogLevel::Info,
@@ -965,7 +973,7 @@ async fn spawn_ssh_session(
 async fn write_session_input(
     request: Request<'_>,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<guardrails::InputOutcome, String> {
     let session_id = request
         .headers()
         .get("x-session-id")
@@ -979,49 +987,38 @@ async fn write_session_input(
             .map_err(|e| format!("invalid input payload: {e}"))?,
     };
 
-    let handle = {
-        let map = state
-            .sessions
-            .lock()
-            .map_err(|_| "session map lock poisoned".to_string())?;
-        map.get(&session_id)
-            .cloned()
-            .ok_or_else(|| format!("session not found: {session_id}"))?
+    let header = |name| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
     };
+    guardrails::write(
+        &state,
+        &session_id,
+        payload,
+        header("x-input-source") == Some("paste"),
+        header("x-bracketed-paste") == Some("true"),
+    )
+}
 
-    if let Ok(text) = std::str::from_utf8(&payload) {
-        match state.guardrail_hook.evaluate_input(
-            handle.host_label(),
-            handle.environment_tag(),
-            text,
-        ) {
-            GuardrailDecision::Allow => {}
-            GuardrailDecision::Deny { reason } => {
-                state.diagnostics.record(
-                    LogLevel::Warn,
-                    "iristty_hooks::guardrail",
-                    "guardrail.denied",
-                    Some(&session_id),
-                    None,
-                    &reason,
-                    Some(ErrorDetails {
-                        category: "guardrail".to_string(),
-                        code: "INPUT_DENIED".to_string(),
-                        os_code: None,
-                        kind: "GuardrailDecision".to_string(),
-                        retryable: false,
-                    }),
-                    json!({ "host": handle.host_label() }),
-                );
-                return Err(format!("Blocked by guardrail: {reason}"));
-            }
-            GuardrailDecision::RequireConfirmation { warning, .. } => {
-                return Err(format!("Confirmation required: {warning}"));
-            }
-        }
-    }
-
-    handle.write_bytes(payload).map_err(|e| e.to_string())
+#[tauri::command]
+fn resolve_session_input(
+    session_id: String,
+    review_id: String,
+    cancel: bool,
+    confirmed_host: String,
+    apply_sanitization: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    guardrails::resolve(
+        &state,
+        &session_id,
+        &review_id,
+        cancel,
+        &confirmed_host,
+        apply_sanitization,
+    )
 }
 
 #[tauri::command]
@@ -1113,6 +1110,7 @@ fn main() {
         .manage(AppState {
             sessions: Mutex::new(HashMap::new()),
             serial_ports: Mutex::new(HashMap::new()),
+            guarded_inputs: Mutex::new(HashMap::new()),
             guardrail_hook: Arc::new(DefaultOssHooks),
             logger,
             diagnostics,
@@ -1136,6 +1134,7 @@ fn main() {
             spawn_serial_session,
             spawn_ssh_session,
             write_session_input,
+            resolve_session_input,
             resize_session,
             close_session,
         ])
@@ -1165,6 +1164,7 @@ mod tests {
             let state = AppState {
                 sessions: Mutex::new(HashMap::new()),
                 serial_ports: Mutex::new(HashMap::new()),
+                guarded_inputs: Mutex::new(HashMap::new()),
                 guardrail_hook: Arc::new(DefaultOssHooks),
                 logger: Arc::new(
                     StructuredLogger::open(
@@ -1224,6 +1224,629 @@ mod tests {
         fn shutdown_and_wait(&self) -> Result<(), TransportError> {
             (self.close)()
         }
+    }
+
+    struct InputTransport {
+        writes: Mutex<Vec<Vec<u8>>>,
+        production: bool,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl SessionTransport for InputTransport {
+        fn host_label(&self) -> &str {
+            "test-host"
+        }
+        fn environment_tag(&self) -> Option<&str> {
+            Some(if self.production {
+                "production"
+            } else {
+                "development"
+            })
+        }
+        fn write_bytes(&self, data: Vec<u8>) -> Result<(), TransportError> {
+            self.writes.lock().unwrap().push(data);
+            if self.fail.load(Ordering::Relaxed) {
+                Err(TransportError::Io(
+                    "simulated partial write failure".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        fn resize(&self, _: TerminalDimensions) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn shutdown(&self) {}
+    }
+
+    fn input_transport(state: &AppState, production: bool) -> Arc<InputTransport> {
+        let transport = Arc::new(InputTransport {
+            writes: Mutex::new(Vec::new()),
+            production,
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("input-test".to_string(), transport.clone());
+        transport
+    }
+
+    fn input_review(outcome: guardrails::InputOutcome) -> serde_json::Value {
+        let outcome = serde_json::to_value(outcome).unwrap();
+        assert_eq!(outcome["kind"], "review");
+        outcome["review"].clone()
+    }
+
+    #[test]
+    fn guardrail_focus_reports_never_prompt_on_startup_or_after_dismissing_a_review() {
+        for production in [false, true] {
+            let fixture = TestApp::new();
+            let state = fixture.state();
+            let transport = input_transport(&state, production);
+            for report in ["\x1b[I", "\x1b[O", "\x1b[I"] {
+                assert!(matches!(
+                    guardrails::write(
+                        &state,
+                        "input-test",
+                        report.as_bytes().to_vec(),
+                        false,
+                        false
+                    )
+                    .unwrap(),
+                    guardrails::InputOutcome::Sent
+                ));
+            }
+            assert!(!state
+                .guarded_inputs
+                .lock()
+                .unwrap()
+                .contains_key("input-test"));
+            guardrails::write(&state, "input-test", b"rm -rf /".to_vec(), false, false).unwrap();
+            let review = input_review(
+                guardrails::write(&state, "input-test", vec![13], false, false).unwrap(),
+            );
+            assert_eq!(review["severity"], "block");
+            for report in ["\x1b[O", "\x1b[I"] {
+                assert!(matches!(
+                    guardrails::write(
+                        &state,
+                        "input-test",
+                        report.as_bytes().to_vec(),
+                        false,
+                        false
+                    )
+                    .unwrap(),
+                    guardrails::InputOutcome::Sent
+                ));
+            }
+            guardrails::resolve(
+                &state,
+                "input-test",
+                review["id"].as_str().unwrap(),
+                true,
+                "",
+                false,
+            )
+            .unwrap();
+            for input in ["\x1b[I", "\u{15}", "echo ok", "\x1b[O", "\x1b[I", "\r"] {
+                assert!(matches!(
+                    guardrails::write(
+                        &state,
+                        "input-test",
+                        input.as_bytes().to_vec(),
+                        false,
+                        false
+                    )
+                    .unwrap(),
+                    guardrails::InputOutcome::Sent
+                ));
+            }
+            assert!(transport
+                .writes
+                .lock()
+                .unwrap()
+                .ends_with(&[b"\r".to_vec()]));
+        }
+    }
+
+    #[test]
+    fn guardrail_report_exemption_never_applies_to_paste_or_mixed_command_payloads() {
+        let fixture = TestApp::new();
+        let state = fixture.state();
+        let transport = input_transport(&state, false);
+        let pasted = input_review(
+            guardrails::write(&state, "input-test", b"\x1b[I".to_vec(), true, false).unwrap(),
+        );
+        assert_eq!(pasted["requiresSanitization"], true);
+        assert!(transport.writes.lock().unwrap().is_empty());
+        guardrails::resolve(
+            &state,
+            "input-test",
+            pasted["id"].as_str().unwrap(),
+            true,
+            "",
+            false,
+        )
+        .unwrap();
+        let injected = input_review(
+            guardrails::write(
+                &state,
+                "input-test",
+                b"\x1b[Irm -rf /".to_vec(),
+                false,
+                false,
+            )
+            .unwrap(),
+        );
+        assert_eq!(injected["severity"], "block");
+        assert!(transport.writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn guardrail_paste_previews_preserve_clipboard_text_despite_untracked_context() {
+        let fixture = TestApp::new();
+        let state = fixture.state();
+        let transport = input_transport(&state, false);
+        for input in ["echo stale ", "\x1b[A"] {
+            guardrails::write(
+                &state,
+                "input-test",
+                input.as_bytes().to_vec(),
+                false,
+                false,
+            )
+            .unwrap();
+        }
+        let clipboard = "\x1b[31mecho A\u{200b}\u{202e}\nWrite-Output ok\x1b[0m";
+        let review = input_review(
+            guardrails::write(
+                &state,
+                "input-test",
+                clipboard.as_bytes().to_vec(),
+                true,
+                true,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            review["originalPreview"],
+            iristty_core::guardrail::visible_preview(clipboard)
+        );
+        assert_eq!(review["sanitizedPreview"], "echo A\nWrite-Output ok");
+        let findings = review["findings"].as_array().unwrap();
+        let fallback = findings
+            .iter()
+            .position(|finding| finding == "untrackedInput")
+            .unwrap();
+        for expected in ["invisibleCharacters", "ansiEscape"] {
+            assert!(
+                findings
+                    .iter()
+                    .position(|finding| finding == expected)
+                    .unwrap()
+                    < fallback
+            );
+        }
+        assert_eq!(transport.writes.lock().unwrap().len(), 2);
+        guardrails::resolve(
+            &state,
+            "input-test",
+            review["id"].as_str().unwrap(),
+            false,
+            "",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            transport.writes.lock().unwrap().last().unwrap(),
+            b"\x1b[200~echo A\rWrite-Output ok\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn guardrail_clipboard_examples_have_exact_previews_despite_untracked_shell_input() {
+        for (clipboard, original, sanitized, finding) in [
+            (
+                "echo hello\u{200b} \u{202e}world",
+                "echo hello\\u{200b} \\u{202e}world",
+                "echo hello world",
+                "invisibleCharacters",
+            ),
+            (
+                "\x1b[2Jwhoami\x1b]0;injected-title\x07",
+                "\\u{1b}[2Jwhoami\\u{1b}]0;injected-title\\u{7}",
+                "whoami",
+                "ansiEscape",
+            ),
+        ] {
+            let fixture = TestApp::new();
+            let state = fixture.state();
+            let transport = input_transport(&state, false);
+            guardrails::write(&state, "input-test", b"\x16".to_vec(), false, false).unwrap();
+            let review = input_review(
+                guardrails::write(
+                    &state,
+                    "input-test",
+                    clipboard.as_bytes().to_vec(),
+                    true,
+                    false,
+                )
+                .unwrap(),
+            );
+            assert_eq!(review["originalPreview"], original);
+            assert_eq!(review["sanitizedPreview"], sanitized);
+            assert_eq!(review["findings"][0], finding);
+            assert!(review["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == "untrackedInput"));
+            assert_eq!(transport.writes.lock().unwrap().concat(), b"\x16");
+            guardrails::resolve(
+                &state,
+                "input-test",
+                review["id"].as_str().unwrap(),
+                false,
+                "",
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                transport.writes.lock().unwrap().last().unwrap(),
+                sanitized.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn guardrail_bracketed_paste_retains_multiline_text_until_enter() {
+        let fixture = TestApp::new();
+        let state = fixture.state();
+        let transport = input_transport(&state, false);
+        let clipboard = "echo one\necho two\n";
+        let review = input_review(
+            guardrails::write(
+                &state,
+                "input-test",
+                clipboard.as_bytes().to_vec(),
+                true,
+                true,
+            )
+            .unwrap(),
+        );
+        assert_eq!(review["originalPreview"], clipboard);
+        assert_eq!(review["sanitizedPreview"], clipboard);
+        guardrails::resolve(
+            &state,
+            "input-test",
+            review["id"].as_str().unwrap(),
+            false,
+            "",
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            guardrails::write(&state, "input-test", vec![13], false, false).unwrap(),
+            guardrails::InputOutcome::Sent
+        ));
+        assert_eq!(transport.writes.lock().unwrap().last().unwrap(), b"\r");
+
+        let clipboard = "Remove-Item -Recurse ./build\n";
+        let review = input_review(
+            guardrails::write(
+                &state,
+                "input-test",
+                clipboard.as_bytes().to_vec(),
+                true,
+                true,
+            )
+            .unwrap(),
+        );
+        guardrails::resolve(
+            &state,
+            "input-test",
+            review["id"].as_str().unwrap(),
+            false,
+            "test-host",
+            false,
+        )
+        .unwrap();
+        let submitted =
+            input_review(guardrails::write(&state, "input-test", vec![13], false, false).unwrap());
+        assert_eq!(submitted["severity"], "confirmHost");
+        assert!(submitted["sanitizedPreview"]
+            .as_str()
+            .unwrap()
+            .contains(clipboard));
+        assert!(!submitted["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding == "untrackedInput"));
+    }
+
+    #[test]
+    fn guardrail_paste_fragment_keeps_its_preview_but_checks_existing_command_context() {
+        let fixture = TestApp::new();
+        let state = fixture.state();
+        let transport = input_transport(&state, false);
+        guardrails::write(&state, "input-test", b"rm ".to_vec(), false, false).unwrap();
+        let clipboard = "-rf /\u{200b}";
+        let review = input_review(
+            guardrails::write(
+                &state,
+                "input-test",
+                clipboard.as_bytes().to_vec(),
+                true,
+                false,
+            )
+            .unwrap(),
+        );
+        assert_eq!(review["severity"], "block");
+        assert_eq!(
+            review["originalPreview"],
+            iristty_core::guardrail::visible_preview(clipboard)
+        );
+        assert_eq!(review["sanitizedPreview"], "-rf /");
+        assert_eq!(transport.writes.lock().unwrap().concat(), b"rm ");
+    }
+
+    #[test]
+    fn guardrail_blocks_split_typed_commands_without_sending_enter_and_allows_editing() {
+        let fixture = TestApp::new();
+        let state = fixture.state();
+        let transport = input_transport(&state, false);
+        for text in ["rm ", "-rf ", "/"] {
+            guardrails::write(&state, "input-test", text.as_bytes().to_vec(), false, false)
+                .unwrap();
+        }
+        let review = input_review(
+            guardrails::write(&state, "input-test", b"\r".to_vec(), false, false).unwrap(),
+        );
+        assert_eq!(review["severity"], "block");
+        assert_eq!(transport.writes.lock().unwrap().concat(), b"rm -rf /");
+        let id = review["id"].as_str().unwrap();
+        assert!(guardrails::resolve(&state, "input-test", id, false, "test-host", true).is_err());
+        assert!(guardrails::write(&state, "input-test", b"x".to_vec(), false, false).is_err());
+        guardrails::resolve(&state, "input-test", id, true, "", false).unwrap();
+        for text in ["\u{15}", "echo ok", "\r"] {
+            assert!(matches!(
+                guardrails::write(&state, "input-test", text.as_bytes().to_vec(), false, false)
+                    .unwrap(),
+                guardrails::InputOutcome::Sent
+            ));
+        }
+        shutdown_registered_session(&state, "input-test", "test", None).unwrap();
+        assert!(!state
+            .guarded_inputs
+            .lock()
+            .unwrap()
+            .contains_key("input-test"));
+    }
+
+    #[test]
+    fn guardrail_confirmation_is_destination_bound_and_single_use() {
+        let fixture = TestApp::new();
+        let state = fixture.state();
+        let transport = input_transport(&state, false);
+        let review = input_review(
+            guardrails::write(&state, "input-test", b"Stop-Computer".to_vec(), true, false)
+                .unwrap(),
+        );
+        let id = review["id"].as_str().unwrap();
+        assert_eq!(review["severity"], "confirmHost");
+        assert!(guardrails::resolve(&state, "input-test", id, false, "wrong-host", false).is_err());
+        assert!(transport.writes.lock().unwrap().is_empty());
+        guardrails::resolve(&state, "input-test", id, false, "test-host", false).unwrap();
+        assert!(guardrails::resolve(&state, "input-test", id, false, "test-host", false).is_err());
+        assert_eq!(
+            *transport.writes.lock().unwrap(),
+            vec![b"Stop-Computer".to_vec()]
+        );
+    }
+
+    #[test]
+    fn guardrail_production_sanitization_is_explicit_and_diagnostics_exclude_input() {
+        let fixture = TestApp::new();
+        let state = fixture.state();
+        let transport = input_transport(&state, true);
+        let input = "echo public\r\nWrite-Output ok\u{200b}\u{1b}]52;c;DUMMY_TOKEN\u{7}";
+        let review = input_review(
+            guardrails::write(&state, "input-test", input.as_bytes().to_vec(), true, false)
+                .unwrap(),
+        );
+        let id = review["id"].as_str().unwrap();
+        assert_eq!(review["severity"], "confirmHost");
+        assert_eq!(review["requiresSanitization"], true);
+        assert!(guardrails::resolve(&state, "input-test", id, false, "", true).is_err());
+        assert!(guardrails::resolve(&state, "input-test", id, false, "test-host", false).is_err());
+        assert!(transport.writes.lock().unwrap().is_empty());
+        guardrails::resolve(&state, "input-test", id, false, "test-host", true).unwrap();
+        assert_eq!(
+            transport.writes.lock().unwrap()[0],
+            b"echo public\rWrite-Output ok"
+        );
+        guardrails::write(&state, "input-test", vec![3], false, false).unwrap();
+        let blocked = input_review(
+            guardrails::write(
+                &state,
+                "input-test",
+                b"Format-Volume -DriveLetter D".to_vec(),
+                true,
+                false,
+            )
+            .unwrap(),
+        );
+        assert_eq!(blocked["severity"], "block");
+        let logs = std::fs::read_to_string(
+            fixture
+                .path
+                .join("diagnostics")
+                .join("iristty-events.jsonl"),
+        )
+        .unwrap();
+        for event in ["guardrail.warned", "guardrail.blocked", "paste.sanitized"] {
+            assert!(logs.contains(event));
+        }
+        for text in [
+            "DUMMY_TOKEN",
+            "echo public",
+            "Write-Output",
+            "Format-Volume",
+        ] {
+            assert!(!logs.contains(text), "{text}");
+        }
+        guardrails::resolve(
+            &state,
+            "input-test",
+            blocked["id"].as_str().unwrap(),
+            true,
+            "",
+            false,
+        )
+        .unwrap();
+        let empty = input_review(
+            guardrails::write(&state, "input-test", b"\x1b[2J".to_vec(), true, false).unwrap(),
+        );
+        assert_eq!(empty["hasSendableInput"], false);
+        assert!(guardrails::resolve(
+            &state,
+            "input-test",
+            empty["id"].as_str().unwrap(),
+            false,
+            "test-host",
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn guardrail_preserves_bracketed_paste_and_requests_review_for_untracked_history() {
+        let fixture = TestApp::new();
+        let state = fixture.state();
+        let transport = input_transport(&state, false);
+        let review = input_review(
+            guardrails::write(
+                &state,
+                "input-test",
+                b"echo one\necho two".to_vec(),
+                true,
+                true,
+            )
+            .unwrap(),
+        );
+        assert_eq!(review["severity"], "warn");
+        guardrails::resolve(
+            &state,
+            "input-test",
+            review["id"].as_str().unwrap(),
+            false,
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            transport.writes.lock().unwrap()[0],
+            b"\x1b[200~echo one\recho two\x1b[201~"
+        );
+        guardrails::write(&state, "input-test", vec![3], false, false).unwrap();
+        guardrails::write(&state, "input-test", b"\x1b[A".to_vec(), false, false).unwrap();
+        let review = input_review(
+            guardrails::write(&state, "input-test", b"\r".to_vec(), false, false).unwrap(),
+        );
+        assert!(review["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding == "untrackedInput"));
+        assert!(review["sanitizedPreview"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .is_empty());
+        assert_eq!(review["hasSendableInput"], true);
+    }
+
+    #[test]
+    fn guardrail_failed_confirmation_write_cannot_replay_partial_input() {
+        let fixture = TestApp::new();
+        let state = fixture.state();
+        let transport = input_transport(&state, false);
+        let review = input_review(
+            guardrails::write(
+                &state,
+                "input-test",
+                b"echo one\necho two".to_vec(),
+                true,
+                false,
+            )
+            .unwrap(),
+        );
+        transport.fail.store(true, Ordering::Relaxed);
+        let id = review["id"].as_str().unwrap();
+        assert!(guardrails::resolve(&state, "input-test", id, false, "", false).is_err());
+        assert!(guardrails::resolve(&state, "input-test", id, false, "", false).is_err());
+        assert_eq!(transport.writes.lock().unwrap().len(), 1);
+        guardrails::resolve(&state, "input-test", id, true, "", false).unwrap();
+    }
+
+    #[test]
+    fn guardrail_rechecks_extension_policy_before_a_confirmed_write() {
+        struct ChangingPolicy(Arc<std::sync::atomic::AtomicBool>);
+        impl SessionGuardrailHook for ChangingPolicy {
+            fn evaluate_input(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> iristty_hooks::GuardrailDecision {
+                if self.0.load(Ordering::Relaxed) {
+                    iristty_hooks::GuardrailDecision::Deny {
+                        reason: "DUMMY_PRIVATE_POLICY".to_string(),
+                    }
+                } else {
+                    iristty_hooks::GuardrailDecision::RequireConfirmation {
+                        warning: "DUMMY_PRIVATE_POLICY".to_string(),
+                        require_hostname_input: true,
+                    }
+                }
+            }
+            fn setting_lock_status(&self, key: &str) -> iristty_hooks::PolicyLockStatus {
+                DefaultOssHooks.setting_lock_status(key)
+            }
+        }
+        let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut fixture = TestApp::new();
+        Arc::get_mut(fixture.state.as_mut().unwrap())
+            .unwrap()
+            .guardrail_hook = Arc::new(ChangingPolicy(denied.clone()));
+        let state = fixture.state();
+        let transport = input_transport(&state, false);
+        let review = input_review(
+            guardrails::write(&state, "input-test", b"echo ok".to_vec(), true, false).unwrap(),
+        );
+        denied.store(true, Ordering::Relaxed);
+        assert!(guardrails::resolve(
+            &state,
+            "input-test",
+            review["id"].as_str().unwrap(),
+            false,
+            "test-host",
+            false
+        )
+        .is_err());
+        assert!(transport.writes.lock().unwrap().is_empty());
+        let logs = std::fs::read_to_string(
+            fixture
+                .path
+                .join("diagnostics")
+                .join("iristty-events.jsonl"),
+        )
+        .unwrap();
+        assert!(logs.contains("guardrail.blocked"));
+        assert!(!logs.contains("DUMMY_PRIVATE_POLICY"));
     }
 
     #[test]

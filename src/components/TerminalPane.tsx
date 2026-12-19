@@ -1,10 +1,15 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
+import { useTranslation } from "react-i18next";
 import "@xterm/xterm/css/xterm.css";
 import type { PendingHostKeyPrompt, SessionTarget } from "../types/session";
+import type { InputOutcome, InputResolution, InputReview } from "../types/guardrail";
+import { GuardrailModal } from "./GuardrailModal";
+import { allowTerminalKeyEvent, readTerminalClipboard } from "./terminalClipboard";
+import type { ClipboardReadFailure } from "./terminalClipboard";
 
 interface SessionClosedEvent {
   sessionId: string;
@@ -78,6 +83,12 @@ function formatHexDump(bytes: Uint8Array): string {
   return chunks.join("\r\n") + "\r\n";
 }
 
+// Keep in sync with iristty_core::guardrail::terminal_report; never classify paste as a report.
+function isTerminalReport(data: string): boolean {
+  const match = /^\u001b\[(?:I|O|0n|\??[0-9]+;[0-9]+R|[?>][0-9]+(?:;[0-9]+)*c|[468];[0-9]+;[0-9]+t|\??[0-9]+;[0-9]+\$y)$/.exec(data);
+  return match?.[0] === data;
+}
+
 export function TerminalPane({
   tabId,
   isActive,
@@ -91,11 +102,17 @@ export function TerminalPane({
   onSessionClosed,
   onSessionError,
 }: TerminalPaneProps) {
+  const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
   const hexModeRef = useRef<boolean>(hexMode);
+  const [inputReview, setInputReview] = useState<InputReview | null>(null);
+  const [inputError, setInputError] = useState<string | ClipboardReadFailure | null>(null);
+  const resolveInputRef = useRef<((resolution: InputResolution) => Promise<void>) | null>(null);
+  const activeRef = useRef(isActive);
+  const inputBlockedRef = useRef(false);
 
   useEffect(() => {
     hexModeRef.current = hexMode;
@@ -104,6 +121,9 @@ export function TerminalPane({
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    setInputReview(null);
+    setInputError(null);
+    inputBlockedRef.current = false;
 
     const tokenTheme = readTerminalThemeFromTokens();
     const term = new Terminal({
@@ -133,6 +153,11 @@ export function TerminalPane({
     let closedByBackend = false;
     let closingRequested = false;
     let disposed = false;
+    let inputPaused = false;
+    let pendingReview: InputReview | null = null;
+    let inputQueue = Promise.resolve();
+    let inputGeneration = 0;
+    let resolvingInput = false;
     const encoder = new TextEncoder();
 
     const outputChannel = new Channel<ArrayBuffer | Uint8Array | number[]>();
@@ -155,7 +180,10 @@ export function TerminalPane({
     closedChannel.onmessage = (evt) => {
       closedByBackend = true;
       activeSessionId = null;
+      pendingReview = null;
       if (!disposed) {
+        setInputReview(null);
+        setInputError(null);
         onSessionClosed(tabId, evt.reason);
       }
     };
@@ -254,16 +282,95 @@ export function TerminalPane({
       }
     });
 
-    const dataSub = term.onData((data) => {
-      if (!activeSessionId || closingRequested) return;
-      const rawBytes = encoder.encode(data);
-      void invoke("write_session_input", rawBytes, {
-        headers: { "x-session-id": activeSessionId },
-      }).catch((err: unknown) => {
-        if (!disposed) {
-          onSessionError(tabId, String(err));
+    const sendInput = (data: string, paste = false) => {
+      const report = !paste && isTerminalReport(data);
+      if (!data || !activeSessionId || closingRequested || (!report && (inputPaused || resolvingInput))) return;
+      const generation = inputGeneration;
+      const bracketed = paste && term.modes.bracketedPasteMode;
+      inputQueue = inputQueue.then(async () => {
+        if (!activeSessionId || closingRequested || disposed ||
+          (!report && (inputPaused || resolvingInput || generation !== inputGeneration))) return;
+        const outcome = await invoke<InputOutcome>("write_session_input", encoder.encode(data), {
+          headers: {
+            "x-session-id": activeSessionId,
+            "x-input-source": report ? "terminalReport" : paste ? "paste" : "keyboard",
+            "x-bracketed-paste": String(bracketed),
+          },
+        });
+        if (disposed || closingRequested || closedByBackend) return;
+        if (!report && generation !== inputGeneration) return;
+        if (outcome.kind === "review") {
+          if (report) throw new Error("terminal report unexpectedly requires input review");
+          inputGeneration += 1;
+          inputPaused = true;
+          inputBlockedRef.current = true;
+          pendingReview = outcome.review;
+          setInputReview(outcome.review);
         }
+      }).catch((err: unknown) => {
+        if (disposed || closingRequested || closedByBackend) return;
+        if (report) {
+          onSessionError(tabId, String(err));
+          return;
+        }
+        if (generation !== inputGeneration) return;
+        inputGeneration += 1;
+        inputPaused = true;
+        inputBlockedRef.current = true;
+        setInputError(String(err));
       });
+    };
+    resolveInputRef.current = async (resolution) => {
+      if (resolvingInput) throw new Error("an input decision is already in progress");
+      resolvingInput = true;
+      inputPaused = true;
+      inputBlockedRef.current = true;
+      inputGeneration += 1;
+      try {
+        if (pendingReview && activeSessionId && !closedByBackend && !closingRequested) {
+          await invoke("resolve_session_input", {
+            sessionId: activeSessionId,
+            reviewId: pendingReview.id,
+            ...resolution,
+          });
+        } else if (!resolution.cancel) {
+          throw new Error("session is no longer available");
+        }
+        if (disposed) return;
+        pendingReview = null;
+        setInputReview(null);
+        setInputError(null);
+        if (activeRef.current) term.focus();
+        inputPaused = false;
+        inputBlockedRef.current = false;
+      } finally {
+        resolvingInput = false;
+      }
+    };
+    const pasteInput = (event: ClipboardEvent) => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!activeSessionId || closingRequested || disposed || inputPaused || resolvingInput) return;
+      const clipboard = readTerminalClipboard(event.clipboardData);
+      if (!clipboard.ok) {
+        const generation = inputGeneration;
+        inputQueue = inputQueue.then(() => {
+          if (!activeSessionId || closingRequested || disposed || inputPaused || resolvingInput ||
+            generation !== inputGeneration) return;
+          inputGeneration += 1;
+          inputPaused = true;
+          inputBlockedRef.current = true;
+          setInputError(clipboard.error);
+        });
+        return;
+      }
+      sendInput(clipboard.text, true);
+    };
+    // Let the browser provide clipboard text instead of forwarding Ctrl+V to the shell.
+    term.attachCustomKeyEventHandler(allowTerminalKeyEvent);
+    el.addEventListener("paste", pasteInput, true);
+    const dataSub = term.onData((data) => {
+      sendInput(data);
     });
 
     const observer = new ResizeObserver(() => {
@@ -284,6 +391,8 @@ export function TerminalPane({
       disposed = true;
       observer.disconnect();
       dataSub.dispose();
+      el.removeEventListener("paste", pasteInput, true);
+      resolveInputRef.current = null;
       webglRef.current?.dispose();
       webglRef.current = null;
       fitRef.current = null;
@@ -305,9 +414,10 @@ export function TerminalPane({
   ]);
 
   useEffect(() => {
+    activeRef.current = isActive;
     if (isActive && fitRef.current && termRef.current) {
       fitRef.current.fit();
-      termRef.current.focus();
+      if (!inputBlockedRef.current) termRef.current.focus();
     }
   }, [isActive]);
 
@@ -328,5 +438,19 @@ export function TerminalPane({
     term.refresh(0, Math.max(0, term.rows - 1));
   }, [theme]);
 
-  return <div ref={containerRef} className="terminal-host" />;
+  return <>
+    <div ref={containerRef} className="terminal-host" />
+    {isActive && (inputReview || inputError) && <GuardrailModal
+      key={inputReview?.id ?? "input-error"}
+      review={inputReview}
+      inputError={inputError !== null && typeof inputError === "object"
+        ? t(`guardrailClipboard_${inputError.reason}`, { error: inputError.detail })
+        : inputError}
+      onResolve={async (resolution) => {
+        const resolve = resolveInputRef.current;
+        if (!resolve) throw new Error("session is no longer available");
+        await resolve(resolution);
+      }}
+    />}
+  </>;
 }

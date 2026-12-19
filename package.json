@@ -9,6 +9,7 @@
     "dev": "vite",
     "prebuild": "npm run tokens",
     "build": "tsc && vite build",
+    "test:clipboard": "node --experimental-strip-types --test tests/terminal-clipboard.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
