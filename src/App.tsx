@@ -6,6 +6,7 @@ import { SerialConnectModal } from "./components/SerialConnectModal";
 import { SshConnectModal } from "./components/SshConnectModal";
 import { TerminalPane } from "./components/TerminalPane";
 import { PortForwardDrawer } from "./components/PortForwardDrawer";
+import { SftpSidebar } from "./components/SftpSidebar";
 import type {
   EnvironmentTag,
   PendingHostKeyPrompt,
@@ -21,6 +22,9 @@ interface RuntimeInfo {
 }
 
 let nextTabCounter = 1;
+const SIDEBAR_MIN = 200;
+const SIDEBAR_MAX = 640;
+const SIDEBAR_DEFAULT = 260;
 
 function createLocalTab(label: string): TabDescriptor {
   const id = `tab-${nextTabCounter++}`;
@@ -54,11 +58,51 @@ export function App() {
   const [theme, setTheme] = useState<"dark" | "high-contrast-dark">("dark");
   const [bundleNotice, setBundleNotice] = useState<string | null>(null);
   const sessionClosers = useRef(new Map<string, () => Promise<void>>());
+  const dirtySftpTabs = useRef(new Set<string>());
   const tabActions = useRef(new Set<string>());
   const [pendingTabIds, setPendingTabIds] = useState<Set<string>>(new Set());
   const [profileUseError, setProfileUseError] = useState<{ id: string; error: string } | null>(null);
   const touchingProfiles = useRef(new Set<string>());
   const [touchingProfileIds, setTouchingProfileIds] = useState<Set<string>>(new Set());
+  const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT);
+  const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
+  const [sidebarError, setSidebarError] = useState<string | null>(null);
+  const sidebarWidthRef = useRef(SIDEBAR_DEFAULT);
+  const sidebarChanged = useRef(false);
+  const sidebarDrag = useRef<{ x: number; width: number } | null>(null);
+  const sidebarSaves = useRef(Promise.resolve());
+
+  const updateSidebarWidth = (width: number, save: boolean) => {
+    const value = Math.round(Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, width)));
+    sidebarChanged.current = true;
+    sidebarWidthRef.current = value;
+    setSidebarWidth(value);
+    if (save) {
+      sidebarSaves.current = sidebarSaves.current.then(async () => {
+        try {
+          await invoke("set_sidebar_width", { width: value });
+          setSidebarError(null);
+        } catch (error: unknown) {
+          setSidebarError(String(error));
+        }
+      });
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    void invoke<number | null>("get_sidebar_width").then((value) => {
+      if (active && value !== null && !sidebarChanged.current) {
+        sidebarWidthRef.current = value;
+        setSidebarWidth(value);
+      }
+    }).catch((error: unknown) => { if (active) setSidebarError(String(error)); });
+    const resize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", resize);
+    return () => { active = false; window.removeEventListener("resize", resize); };
+  }, []);
+
+  const visibleSidebarWidth = Math.min(sidebarWidth, Math.max(SIDEBAR_MIN, viewportWidth - SIDEBAR_MIN));
 
   const touchProfile = async (id: string) => {
     if (touchingProfiles.current.has(id)) return;
@@ -169,6 +213,11 @@ export function App() {
 
   const handleSessionStarting = useCallback((tabId: string, close: () => Promise<void>) => {
     sessionClosers.current.set(tabId, close);
+  }, []);
+
+  const handleSftpDirtyChange = useCallback((tabId: string, dirty: boolean) => {
+    if (dirty) dirtySftpTabs.current.add(tabId);
+    else dirtySftpTabs.current.delete(tabId);
   }, []);
 
   const closeExistingSession = async (tab: TabDescriptor): Promise<boolean> => {
@@ -298,6 +347,7 @@ export function App() {
 
   const closeTab = (tabId: string) => runTabAction(tabId, async () => {
     const targetTab = tabs.find((item) => item.tabId === tabId);
+    if (dirtySftpTabs.current.has(tabId) && !window.confirm(t("sftpDiscardTab"))) return;
     if (!targetTab || !(await closeExistingSession(targetTab))) return;
     sessionClosers.current.delete(tabId);
     setTabs((prev) => {
@@ -402,9 +452,13 @@ export function App() {
         </div>
       </header>
 
-      <div className="workspace">
-        <aside className="sidebar" aria-label={t("sidebarAria")}>
+      <div className="workspace" style={{ gridTemplateColumns: `${visibleSidebarWidth}px var(--iris-space-2) minmax(0, 1fr)` }}>
+        <aside id="session-sidebar" className="sidebar" aria-label={t("sidebarAria")}>
           <span className="sidebar-section-label">{t("sidebarHeading")}</span>
+          {sidebarError && <div className="state-card state-card-error" role="alert">
+            <span>{t("sidebarWidthError", { error: sidebarError })}</span>
+            <button type="button" className="btn btn-secondary" onClick={() => updateSidebarWidth(sidebarWidthRef.current, true)}>{t("sidebarWidthRetry")}</button>
+          </div>}
           <input
             type="search"
             className="search-input"
@@ -460,7 +514,52 @@ export function App() {
               ))}
             </div>
           )}
+          {tabs.map((tab) =>
+            tab.target.kind === "ssh"
+              ? <SftpSidebar key={tab.tabId} tabId={tab.tabId} sessionId={tab.backendSessionId}
+                  hidden={tab.tabId !== activeTab?.tabId} onDirtyChange={handleSftpDirtyChange} />
+              : null
+          )}
         </aside>
+
+        <div className="sidebar-resizer" role="separator" aria-label={t("sidebarResize")}
+          aria-orientation="vertical" aria-controls="session-sidebar" tabIndex={0}
+          aria-valuemin={SIDEBAR_MIN} aria-valuemax={SIDEBAR_MAX} aria-valuenow={visibleSidebarWidth}
+          onPointerDown={(event) => {
+            if (event.button !== 0) return;
+            sidebarDrag.current = { x: event.clientX, width: visibleSidebarWidth };
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            if (sidebarDrag.current) updateSidebarWidth(sidebarDrag.current.width + event.clientX - sidebarDrag.current.x, false);
+          }}
+          onPointerUp={() => {
+            if (sidebarDrag.current) {
+              sidebarDrag.current = null;
+              updateSidebarWidth(sidebarWidthRef.current, true);
+            }
+          }}
+          onPointerCancel={() => {
+            if (sidebarDrag.current) {
+              sidebarDrag.current = null;
+              updateSidebarWidth(sidebarWidthRef.current, true);
+            }
+          }}
+          onLostPointerCapture={() => {
+            if (sidebarDrag.current) {
+              sidebarDrag.current = null;
+              updateSidebarWidth(sidebarWidthRef.current, true);
+            }
+          }}
+          onDoubleClick={() => updateSidebarWidth(SIDEBAR_DEFAULT, true)}
+          onKeyDown={(event) => {
+            const step = event.shiftKey ? 40 : 10;
+            const next = event.key === "ArrowLeft" ? visibleSidebarWidth - step
+              : event.key === "ArrowRight" ? visibleSidebarWidth + step
+              : event.key === "Home" ? SIDEBAR_MIN
+              : event.key === "End" ? SIDEBAR_MAX : null;
+            if (next !== null) { event.preventDefault(); updateSidebarWidth(next, true); }
+          }} />
 
         <div className="main-column">
           <div className="tabbar" role="tablist">

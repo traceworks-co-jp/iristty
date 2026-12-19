@@ -2,6 +2,7 @@
 
 mod guardrails;
 mod port_forwards;
+mod sftp;
 
 use iristty_core::diagnostics::{DiagnosticLogger, ErrorDetails, LogLevel, SupportBundleResult};
 use iristty_core::logger::{
@@ -1153,6 +1154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?);
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             exit_phase: AtomicU8::new(0),
             sessions: Mutex::new(HashMap::new()),
@@ -1166,6 +1168,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
         })
         .invoke_handler(tauri::generate_handler![
+            sftp::sftp_download_destination,
+            sftp::sftp_open_download_folder,
+            sftp::get_sidebar_width,
+            sftp::set_sidebar_width,
             get_runtime_info,
             export_support_bundle,
             open_support_bundle_dir,
@@ -1189,6 +1195,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             port_forwards::start_port_forward,
             port_forwards::stop_port_forward,
             port_forwards::delete_port_forward,
+            sftp::sftp_list,
+            sftp::sftp_stat,
+            sftp::sftp_mutate,
+            sftp::sftp_read,
+            sftp::sftp_prepare_save,
+            sftp::sftp_resolve_save,
+            sftp::sftp_transfer,
+            sftp::sftp_cancel_transfer,
         ])
         .build(tauri::generate_context!())?;
     app.run(|app, event| {

@@ -6,6 +6,9 @@ pub mod profiles;
 pub mod pty;
 pub mod serial;
 pub mod session;
+pub mod sftp;
+pub mod sftp_manager;
+pub mod sftp_safety;
 pub mod ssh;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};

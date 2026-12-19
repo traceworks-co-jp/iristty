@@ -1,6 +1,7 @@
 use crate::port_forward::{ForwardEvents, PortForwardManager, RemoteRoutes};
 use crate::pty::TerminalDimensions;
 use crate::session::{SessionTransport, TransportError};
+use crate::sftp_manager::SftpManager;
 use async_trait::async_trait;
 use russh::client::{self, Config, Handle};
 use russh::{ChannelMsg, Disconnect};
@@ -213,6 +214,7 @@ pub struct SshSessionHandle {
     stop: watch::Sender<bool>,
     completion: ShutdownCompletion,
     forwards: Arc<PortForwardManager>,
+    sftp: Arc<SftpManager>,
 }
 
 impl SshSessionHandle {
@@ -352,6 +354,8 @@ impl SshSessionHandle {
             stop.clone(),
         ));
         let worker_forwards = Arc::clone(&forwards);
+        let sftp = Arc::new(SftpManager::new(Arc::clone(&connection), stop.clone()));
+        let worker_sftp = Arc::clone(&sftp);
 
         tokio::spawn(async move {
             let mut close_reason: Option<String> = None;
@@ -412,6 +416,11 @@ impl SshSessionHandle {
                 .shutdown()
                 .await
                 .map_err(|error| error.to_string());
+            if let Err(error) = worker_sftp.shutdown().await {
+                if shutdown_result.is_ok() {
+                    shutdown_result = Err(error);
+                }
+            }
             let disconnected = tokio::time::timeout(Duration::from_secs(10), async {
                 let mut session = connection.lock().await;
                 if !session.is_closed() {
@@ -451,6 +460,7 @@ impl SshSessionHandle {
             stop,
             completion,
             forwards,
+            sftp,
         })
     }
 }
@@ -525,6 +535,10 @@ impl SessionTransport for SshSessionHandle {
 
     fn port_forwards(&self) -> Option<Arc<PortForwardManager>> {
         Some(Arc::clone(&self.forwards))
+    }
+
+    fn sftp(&self) -> Option<Arc<SftpManager>> {
+        Some(Arc::clone(&self.sftp))
     }
 }
 

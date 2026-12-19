@@ -5,6 +5,7 @@ use crate::ssh::{SshAuthMethod, SshConnectRequest, SshSessionHandle};
 use async_trait::async_trait;
 use russh::{server, ChannelId};
 use russh_keys::key::KeyPair;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -13,6 +14,150 @@ struct TestServer {
     channels: Vec<Channel<server::Msg>>,
     tasks: JoinSet<()>,
     listeners: BTreeMap<u32, JoinHandle<()>>,
+    sftp_id: Option<ChannelId>,
+    sftp_closes: Arc<AtomicUsize>,
+    sftp_writes: Arc<AtomicUsize>,
+}
+
+struct TestSftp {
+    writes: Arc<AtomicUsize>,
+}
+
+impl russh_sftp::server::Handler for TestSftp {
+    type Error = russh_sftp::protocol::StatusCode;
+
+    fn unimplemented(&self) -> Self::Error {
+        Self::Error::OpUnsupported
+    }
+
+    async fn realpath(
+        &mut self,
+        id: u32,
+        path: String,
+    ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+        Ok(russh_sftp::protocol::Name {
+            id,
+            files: vec![russh_sftp::protocol::File::dummy(match path.as_str() {
+                "." => "/home/test",
+                "/home/test/link" => "/home/test/actual",
+                "/home/test/outside" => "/outside",
+                _ => &path,
+            })],
+        })
+    }
+
+    async fn stat(
+        &mut self,
+        id: u32,
+        path: String,
+    ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+        Ok(russh_sftp::protocol::Attrs {
+            id,
+            attrs: russh_sftp::protocol::FileAttributes {
+                size: Some(if path == "/home/test/text" {
+                    4
+                } else {
+                    1_000_000_000
+                }),
+                permissions: Some(0o100644),
+                ..Default::default()
+            },
+        })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: String,
+        flags: russh_sftp::protocol::OpenFlags,
+        _: russh_sftp::protocol::FileAttributes,
+    ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+        if flags.contains(russh_sftp::protocol::OpenFlags::TRUNCATE) {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(russh_sftp::protocol::Handle {
+            id,
+            handle: filename,
+        })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<russh_sftp::protocol::Data, Self::Error> {
+        if handle == "/home/test/text" {
+            if offset >= 4 {
+                return Err(Self::Error::Eof);
+            }
+            return Ok(russh_sftp::protocol::Data {
+                id,
+                data: b"text"[offset as usize..].to_vec(),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        Ok(russh_sftp::protocol::Data {
+            id,
+            data: vec![b'x'; len as usize],
+        })
+    }
+
+    async fn lstat(
+        &mut self,
+        id: u32,
+        path: String,
+    ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+        self.stat(id, path).await
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        _: String,
+        _: u64,
+        _: Vec<u8>,
+    ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        Ok(russh_sftp::protocol::Status {
+            id,
+            status_code: Self::Error::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        })
+    }
+
+    async fn opendir(
+        &mut self,
+        id: u32,
+        _: String,
+    ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+        Ok(russh_sftp::protocol::Handle {
+            id,
+            handle: "dir".into(),
+        })
+    }
+
+    async fn readdir(
+        &mut self,
+        _: u32,
+        _: String,
+    ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+        Err(Self::Error::Eof)
+    }
+
+    async fn close(
+        &mut self,
+        id: u32,
+        _: String,
+    ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        Ok(russh_sftp::protocol::Status {
+            id,
+            status_code: Self::Error::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        })
+    }
 }
 
 impl Drop for TestServer {
@@ -53,6 +198,43 @@ impl server::Handler for TestServer {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel);
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        id: ChannelId,
+        name: &str,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        if name != "sftp" {
+            session.channel_failure(id);
+            return Ok(());
+        }
+        let Some(index) = self.channels.iter().position(|channel| channel.id() == id) else {
+            return Err(russh::Error::Inconsistent);
+        };
+        let channel = self.channels.remove(index);
+        self.sftp_id = Some(id);
+        session.channel_success(id);
+        russh_sftp::server::run(
+            channel.into_stream(),
+            TestSftp {
+                writes: Arc::clone(&self.sftp_writes),
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        id: ChannelId,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        if self.sftp_id == Some(id) {
+            self.sftp_closes.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -149,6 +331,8 @@ struct Fixture {
     events: Arc<Mutex<Vec<ForwardEvent>>>,
     server_stop: server::Handle,
     closed: tokio::sync::oneshot::Receiver<Option<String>>,
+    sftp_closes: Arc<AtomicUsize>,
+    sftp_writes: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -162,6 +346,10 @@ impl Fixture {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (ready, server_ready) = tokio::sync::oneshot::channel();
+        let sftp_closes = Arc::new(AtomicUsize::new(0));
+        let server_sftp_closes = Arc::clone(&sftp_closes);
+        let sftp_writes = Arc::new(AtomicUsize::new(0));
+        let server_sftp_writes = Arc::clone(&sftp_writes);
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let handler = TestServer {
@@ -169,6 +357,9 @@ impl Fixture {
                 channels: Vec::new(),
                 tasks: JoinSet::new(),
                 listeners: BTreeMap::new(),
+                sftp_id: None,
+                sftp_closes: server_sftp_closes,
+                sftp_writes: server_sftp_writes,
             };
             let result = server::run_stream(config, socket, handler)
                 .await
@@ -221,6 +412,8 @@ impl Fixture {
             events,
             server_stop: server_ready.await.unwrap(),
             closed,
+            sftp_closes,
+            sftp_writes,
         }
     }
 
@@ -244,6 +437,222 @@ impl Fixture {
             .unwrap();
         std::fs::remove_file(self.known_hosts).unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_save_requires_host_confirmation_and_is_single_use() {
+    let fixture = Fixture::new().await;
+    let sftp = fixture.ssh.sftp().unwrap();
+    let review = sftp
+        .prepare_save(
+            "text".into(),
+            Zeroizing::new("text".into()),
+            Zeroizing::new("changed".into()),
+            "test@example:22".into(),
+            crate::sftp_manager::SavePolicy::ConfirmDestination,
+        )
+        .await
+        .unwrap();
+    assert!(sftp.resolve_save(&review.id, true, "wrong").await.is_err());
+    assert_eq!(fixture.sftp_writes.load(Ordering::SeqCst), 0);
+    sftp.resolve_save(&review.id, true, "test@example:22")
+        .await
+        .unwrap();
+    assert_eq!(fixture.sftp_writes.load(Ordering::SeqCst), 1);
+    assert!(sftp
+        .resolve_save(&review.id, true, "test@example:22")
+        .await
+        .is_err());
+    assert!(sftp
+        .prepare_save(
+            "text".into(),
+            Zeroizing::new("stale".into()),
+            Zeroizing::new("changed".into()),
+            "test@example:22".into(),
+            crate::sftp_manager::SavePolicy::ConfirmDestination,
+        )
+        .await
+        .is_err());
+    assert_eq!(fixture.sftp_writes.load(Ordering::SeqCst), 1);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_directory_download_and_upload_path_validation() {
+    use crate::sftp_manager::{SftpRequest, SftpResponse};
+    let fixture = Fixture::new().await;
+    let sftp = fixture.ssh.sftp().unwrap();
+    let directory = std::env::temp_dir().join(format!(
+        "iristty-sftp-path-test-{}-{}",
+        std::process::id(),
+        NEXT_RULE.fetch_add(1, Ordering::Relaxed),
+    ));
+    tokio::fs::create_dir(&directory).await.unwrap();
+    let cancelled = sftp.begin_transfer("directory-download".into()).unwrap();
+    let result = sftp
+        .request(SftpRequest::Download {
+            remote: "text".into(),
+            local: directory.clone(),
+            exact_local: false,
+            cancelled,
+            progress: Arc::new(|_| {}),
+        })
+        .await
+        .unwrap();
+    sftp.end_transfer("directory-download").unwrap();
+    assert!(matches!(result, SftpResponse::Bytes(4)));
+    assert_eq!(
+        tokio::fs::read(directory.join("text")).await.unwrap(),
+        b"text"
+    );
+
+    let cancelled = sftp.begin_transfer("existing-download".into()).unwrap();
+    let result = sftp
+        .request(SftpRequest::Download {
+            remote: "text".into(),
+            local: directory.join("text"),
+            exact_local: true,
+            cancelled,
+            progress: Arc::new(|_| {}),
+        })
+        .await;
+    sftp.end_transfer("existing-download").unwrap();
+    assert_eq!(result.err().unwrap(), "local destination already exists");
+    assert_eq!(
+        tokio::fs::read(directory.join("text")).await.unwrap(),
+        b"text"
+    );
+
+    let cancelled = sftp.begin_transfer("renamed-download".into()).unwrap();
+    let result = sftp
+        .request(SftpRequest::Download {
+            remote: "text".into(),
+            local: directory.join("other.txt"),
+            exact_local: true,
+            cancelled,
+            progress: Arc::new(|_| {}),
+        })
+        .await
+        .unwrap();
+    sftp.end_transfer("renamed-download").unwrap();
+    assert!(matches!(result, SftpResponse::Bytes(4)));
+    assert_eq!(
+        tokio::fs::read(directory.join("other.txt")).await.unwrap(),
+        b"text"
+    );
+
+    let nested = directory.join("nested");
+    tokio::fs::create_dir(&nested).await.unwrap();
+    let cancelled = sftp.begin_transfer("directory-as-filename".into()).unwrap();
+    let result = sftp
+        .request(SftpRequest::Download {
+            remote: "text".into(),
+            local: nested.clone(),
+            exact_local: true,
+            cancelled,
+            progress: Arc::new(|_| {}),
+        })
+        .await;
+    sftp.end_transfer("directory-as-filename").unwrap();
+    assert!(result.is_err());
+    assert!(!nested.join("text").exists());
+    tokio::fs::remove_dir(nested).await.unwrap();
+
+    let cancelled = sftp.begin_transfer("directory-upload".into()).unwrap();
+    let result = sftp
+        .request(SftpRequest::Upload {
+            remote: "new".into(),
+            local: directory.clone(),
+            cancelled,
+            progress: Arc::new(|_| {}),
+        })
+        .await;
+    sftp.end_transfer("directory-upload").unwrap();
+    assert_eq!(
+        result.err().unwrap(),
+        "local upload path must refer to a file, not a directory"
+    );
+    tokio::fs::remove_file(directory.join("text"))
+        .await
+        .unwrap();
+    tokio::fs::remove_file(directory.join("other.txt"))
+        .await
+        .unwrap();
+    tokio::fs::remove_dir(directory).await.unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_shutdown_closes_sftp_channel_and_joins_worker() {
+    let fixture = Fixture::new().await;
+    let sftp = fixture.ssh.sftp().unwrap();
+    let result = sftp
+        .request(crate::sftp_manager::SftpRequest::List(String::new()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, crate::sftp_manager::SftpResponse::Directory(directory)
+        if directory.entries.is_empty() && directory.canonical_path == "/home/test")
+    );
+    let linked = sftp
+        .request(crate::sftp_manager::SftpRequest::List("link".into()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(linked, crate::sftp_manager::SftpResponse::Directory(directory)
+        if directory.canonical_path == "/home/test/actual")
+    );
+    assert!(sftp
+        .request(crate::sftp_manager::SftpRequest::List("outside".into()))
+        .await
+        .is_err());
+    let closes = Arc::clone(&fixture.sftp_closes);
+    fixture.close().await;
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+    assert!(sftp
+        .request(crate::sftp_manager::SftpRequest::List(String::new()))
+        .await
+        .is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_shutdown_cancels_active_sftp_and_removes_partial_download() {
+    use crate::sftp_manager::{SftpRequest, SftpResponse};
+    let fixture = Fixture::new().await;
+    let sftp = fixture.ssh.sftp().unwrap();
+    let cancel = sftp.begin_transfer("shutdown-test".into()).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "iristty-sftp-test-{}-{}",
+        std::process::id(),
+        NEXT_RULE.fetch_add(1, Ordering::Relaxed),
+    ));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::clone(&started);
+    let request = SftpRequest::Download {
+        remote: "infinite".into(),
+        local: path.clone(),
+        exact_local: false,
+        cancelled: cancel,
+        progress: Arc::new(move |bytes| {
+            if bytes > 0 {
+                notify.notify_one();
+            }
+        }),
+    };
+    let transfer_sftp = Arc::clone(&sftp);
+    let transfer = tokio::spawn(async move { transfer_sftp.request(request).await });
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let closes = Arc::clone(&fixture.sftp_closes);
+    fixture.close().await;
+    let result = timeout(Duration::from_secs(5), transfer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!matches!(result, Ok(SftpResponse::Bytes(_))));
+    assert!(!path.exists());
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

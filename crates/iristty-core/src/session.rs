@@ -35,6 +35,10 @@ pub trait SessionTransport: Send + Sync {
         None
     }
 
+    fn sftp(&self) -> Option<std::sync::Arc<crate::sftp_manager::SftpManager>> {
+        None
+    }
+
     /// Override when shutdown has worker completion or errors to propagate to the caller.
     fn shutdown_and_wait(&self) -> Result<(), TransportError> {
         self.shutdown();
