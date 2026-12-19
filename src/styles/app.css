@@ -384,6 +384,12 @@ body,
   min-height: 0;
 }
 
+.terminal-context-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding-bottom: var(--iris-space-2);
+}
+
 .terminal-pane-wrapper[data-hidden="true"] {
   display: none;
 }
@@ -487,6 +493,31 @@ body,
 .log-drawer-dialog {
   max-width: 920px;
   height: 80vh;
+}
+
+.forward-drawer {
+  max-width: 720px;
+}
+
+.forward-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--iris-space-3);
+}
+
+.forward-rules {
+  display: flex;
+  flex-direction: column;
+  gap: var(--iris-space-3);
+}
+
+.forward-rules code {
+  overflow-wrap: anywhere;
+}
+
+.forward-drawer .btn-secondary:active:not(:disabled) {
+  background-color: var(--iris-surface-active);
 }
 
 .log-search-row,

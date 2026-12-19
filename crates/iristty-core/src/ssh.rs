@@ -1,3 +1,4 @@
+use crate::port_forward::{ForwardEvents, PortForwardManager, RemoteRoutes};
 use crate::pty::TerminalDimensions;
 use crate::session::{SessionTransport, TransportError};
 use async_trait::async_trait;
@@ -8,9 +9,9 @@ use russh_keys::load_secret_key;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,16 +103,43 @@ enum HostKeyVerifyState {
     },
 }
 
-struct IrisSshHandler {
+pub(crate) struct IrisSshHandler {
     host_port: String,
     known_hosts_path: PathBuf,
     trust_fingerprint: Option<String>,
     verify_result: Arc<Mutex<Option<HostKeyVerifyState>>>,
+    remote_routes: Arc<RemoteRoutes>,
+    stop: watch::Sender<bool>,
 }
 
 #[async_trait]
 impl client::Handler for IrisSshHandler {
     type Error = russh::Error;
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        self.stop.send_replace(true);
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(error) => Err(error),
+        }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.remote_routes
+            .dispatch(channel, connected_address, connected_port)
+            .await
+    }
 
     async fn check_server_key(
         &mut self,
@@ -174,13 +202,17 @@ impl client::Handler for IrisSshHandler {
 enum SshCommand {
     Data(Vec<u8>),
     Resize(TerminalDimensions),
-    Close,
 }
+
+type ShutdownCompletion = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
 
 pub struct SshSessionHandle {
     host_label: String,
     environment: Option<String>,
     cmd_tx: Mutex<Option<mpsc::Sender<SshCommand>>>,
+    stop: watch::Sender<bool>,
+    completion: ShutdownCompletion,
+    forwards: Arc<PortForwardManager>,
 }
 
 impl SshSessionHandle {
@@ -188,6 +220,7 @@ impl SshSessionHandle {
         req: SshConnectRequest,
         mut on_output: FOutput,
         on_closed: FClosed,
+        forward_events: ForwardEvents,
     ) -> Result<Self, TransportError>
     where
         FOutput: FnMut(Vec<u8>) -> bool + Send + 'static,
@@ -195,6 +228,8 @@ impl SshSessionHandle {
     {
         let host_port = format!("{}:{}", req.host.trim(), req.port);
         let verify_result = Arc::new(Mutex::new(None));
+        let remote_routes = Arc::new(RemoteRoutes::new(forward_events));
+        let (stop, mut stopped) = watch::channel(false);
 
         let config = Arc::new(Config {
             inactivity_timeout: Some(Duration::from_secs(3600)),
@@ -208,6 +243,8 @@ impl SshSessionHandle {
             known_hosts_path: req.known_hosts_path.clone(),
             trust_fingerprint: req.trust_fingerprint_sha256.clone(),
             verify_result: Arc::clone(&verify_result),
+            remote_routes: Arc::clone(&remote_routes),
+            stop: stop.clone(),
         };
 
         let connect_fut = client::connect(config, (req.host.as_str(), req.port), handler);
@@ -258,11 +295,10 @@ impl SshSessionHandle {
                 key_path,
                 passphrase,
             } => {
-                let key_pair: KeyPair = load_secret_key(
-                    &key_path,
-                    passphrase.as_ref().map(|p| p.as_str()),
-                )
-                .map_err(|e| TransportError::AuthFailed(format!("failed to load key: {e}")))?;
+                let key_pair: KeyPair =
+                    load_secret_key(&key_path, passphrase.as_ref().map(|p| p.as_str())).map_err(
+                        |e| TransportError::AuthFailed(format!("failed to load key: {e}")),
+                    )?;
                 session
                     .authenticate_publickey(&req.username, Arc::new(key_pair))
                     .await
@@ -272,7 +308,11 @@ impl SshSessionHandle {
 
         if !authenticated {
             let _ = session
-                .disconnect(Disconnect::AuthCancelledByUser, "authentication rejected", "en")
+                .disconnect(
+                    Disconnect::AuthCancelledByUser,
+                    "authentication rejected",
+                    "en",
+                )
                 .await;
             return Err(TransportError::AuthFailed(
                 "server rejected credentials".to_string(),
@@ -303,30 +343,48 @@ impl SshSessionHandle {
             .map_err(|e| TransportError::Io(format!("shell request refused: {e}")))?;
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SshCommand>(256);
+        let connection = Arc::new(AsyncMutex::new(session));
+        let completion: ShutdownCompletion = Arc::new((Mutex::new(None), Condvar::new()));
+        let worker_completion = Arc::clone(&completion);
+        let forwards = Arc::new(PortForwardManager::new(
+            Arc::clone(&connection),
+            remote_routes,
+            stop.clone(),
+        ));
+        let worker_forwards = Arc::clone(&forwards);
 
         tokio::spawn(async move {
             let mut close_reason: Option<String> = None;
 
             loop {
                 tokio::select! {
+                    biased;
+                    _ = stopped.changed() => break,
                     maybe_cmd = cmd_rx.recv() => {
                         match maybe_cmd {
                             Some(SshCommand::Data(bytes)) => {
-                                if let Err(e) = channel.data(&bytes[..]).await {
+                                let written = tokio::select! {
+                                    biased;
+                                    _ = stopped.changed() => break,
+                                    result = channel.data(&bytes[..]) => result,
+                                };
+                                if let Err(e) = written {
                                     close_reason = Some(format!("SSH write error: {e}"));
                                     break;
                                 }
                             }
                             Some(SshCommand::Resize(dims)) => {
-                                let _ = channel
-                                    .window_change(u32::from(dims.cols), u32::from(dims.rows), 0, 0)
-                                    .await;
+                                let resized = tokio::select! {
+                                    biased;
+                                    _ = stopped.changed() => break,
+                                    result = channel.window_change(u32::from(dims.cols), u32::from(dims.rows), 0, 0) => result,
+                                };
+                                if let Err(error) = resized {
+                                    close_reason = Some(format!("SSH resize error: {error}"));
+                                    break;
+                                }
                             }
-                            Some(SshCommand::Close) | None => {
-                                let _ = channel.eof().await;
-                                let _ = channel.close().await;
-                                break;
-                            }
+                            None => break,
                         }
                     }
                     maybe_msg = channel.wait() => {
@@ -350,9 +408,39 @@ impl SshSessionHandle {
                 }
             }
 
-            let _ = session
-                .disconnect(Disconnect::ByApplication, "session closed", "en")
-                .await;
+            let mut shutdown_result = worker_forwards
+                .shutdown()
+                .await
+                .map_err(|error| error.to_string());
+            let disconnected = tokio::time::timeout(Duration::from_secs(10), async {
+                let mut session = connection.lock().await;
+                if !session.is_closed() {
+                    session
+                        .disconnect(Disconnect::ByApplication, "session closed", "en")
+                        .await?;
+                }
+                (&mut *session).await
+            })
+            .await;
+            match disconnected {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    close_reason.get_or_insert_with(|| format!("SSH disconnect: {error}"));
+                }
+                Err(_) => {
+                    shutdown_result = Err("timed out waiting for SSH disconnect".into());
+                }
+            }
+            if let Err(error) = &shutdown_result {
+                close_reason.get_or_insert_with(|| error.clone());
+            }
+            match worker_completion.0.lock() {
+                Ok(mut result) => *result = Some(shutdown_result),
+                Err(_) => {
+                    close_reason = Some("SSH completion lock poisoned".into());
+                }
+            }
+            worker_completion.1.notify_all();
             on_closed(close_reason);
         });
 
@@ -360,6 +448,9 @@ impl SshSessionHandle {
             host_label: format!("{}@{}", req.username, host_port),
             environment: req.environment,
             cmd_tx: Mutex::new(Some(cmd_tx)),
+            stop,
+            completion,
+            forwards,
         })
     }
 }
@@ -382,12 +473,14 @@ impl SessionTransport for SshSessionHandle {
             guard.as_ref().cloned().ok_or(TransportError::Closed)?
         };
 
-        sender.try_send(SshCommand::Data(data)).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => {
-                TransportError::Io("SSH send buffer full; slow down paste".to_string())
-            }
-            mpsc::error::TrySendError::Closed(_) => TransportError::Closed,
-        })
+        sender
+            .try_send(SshCommand::Data(data))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    TransportError::Io("SSH send buffer full; slow down paste".to_string())
+                }
+                mpsc::error::TrySendError::Closed(_) => TransportError::Closed,
+            })
     }
 
     fn resize(&self, dims: TerminalDimensions) -> Result<(), TransportError> {
@@ -403,11 +496,35 @@ impl SessionTransport for SshSessionHandle {
     }
 
     fn shutdown(&self) {
+        self.stop.send_replace(true);
         if let Ok(mut guard) = self.cmd_tx.lock() {
-            if let Some(tx) = guard.take() {
-                let _ = tx.try_send(SshCommand::Close);
-            }
+            guard.take();
         }
+    }
+
+    fn shutdown_and_wait(&self) -> Result<(), TransportError> {
+        self.shutdown();
+        let result = self
+            .completion
+            .0
+            .lock()
+            .map_err(|_| TransportError::Io("SSH completion lock poisoned".into()))?;
+        let (result, _) = self
+            .completion
+            .1
+            .wait_timeout_while(result, Duration::from_secs(45), |result| result.is_none())
+            .map_err(|_| TransportError::Io("SSH completion lock poisoned".into()))?;
+        match result.as_ref() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(TransportError::Io(error.clone())),
+            None => Err(TransportError::Io(
+                "timed out waiting for SSH workers to stop".into(),
+            )),
+        }
+    }
+
+    fn port_forwards(&self) -> Option<Arc<PortForwardManager>> {
+        Some(Arc::clone(&self.forwards))
     }
 }
 

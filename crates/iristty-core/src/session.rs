@@ -31,6 +31,10 @@ pub trait SessionTransport: Send + Sync {
     fn resize(&self, dims: TerminalDimensions) -> Result<(), TransportError>;
     fn shutdown(&self);
 
+    fn port_forwards(&self) -> Option<std::sync::Arc<crate::port_forward::PortForwardManager>> {
+        None
+    }
+
     /// Override when shutdown has worker completion or errors to propagate to the caller.
     fn shutdown_and_wait(&self) -> Result<(), TransportError> {
         self.shutdown();

@@ -5,6 +5,7 @@ import { LogSearchDrawer } from "./components/LogSearchDrawer";
 import { SerialConnectModal } from "./components/SerialConnectModal";
 import { SshConnectModal } from "./components/SshConnectModal";
 import { TerminalPane } from "./components/TerminalPane";
+import { PortForwardDrawer } from "./components/PortForwardDrawer";
 import type {
   EnvironmentTag,
   PendingHostKeyPrompt,
@@ -47,6 +48,7 @@ export function App() {
   const [sshModalOpen, setSshModalOpen] = useState(false);
   const [serialModalOpen, setSerialModalOpen] = useState(false);
   const [logDrawerOpen, setLogDrawerOpen] = useState(false);
+  const [forwardSessionId, setForwardSessionId] = useState<string | null>(null);
   const [hexMode, setHexMode] = useState(false);
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
   const [theme, setTheme] = useState<"dark" | "high-contrast-dark">("dark");
@@ -81,6 +83,8 @@ export function App() {
     () => tabs.find((tab) => tab.tabId === activeTabId) ?? tabs[0] ?? null,
     [activeTabId, tabs]
   );
+  const forwardTab = tabs.find((tab) => tab.backendSessionId === forwardSessionId &&
+    tab.target.kind === "ssh" && tab.status === "ready");
 
   const visibleTabs = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -495,6 +499,13 @@ export function App() {
           </div>
 
           <main className="terminal-stage">
+            {activeTab?.target.kind === "ssh" && <div className="terminal-context-actions">
+              <button type="button" className="btn btn-secondary"
+                disabled={activeTab.status !== "ready" || !activeTab.backendSessionId || pendingTabIds.has(activeTab.tabId)}
+                onClick={() => setForwardSessionId(activeTab.backendSessionId)}>
+                {t("forwardTitle")}
+              </button>
+            </div>}
             {tabs.map((tab) => {
               const isCurrent = tab.tabId === activeTab?.tabId;
               return (
@@ -612,6 +623,12 @@ export function App() {
           onClose={() => setLogDrawerOpen(false)}
         />
       )}
+      {forwardTab?.backendSessionId && <PortForwardDrawer
+        key={forwardTab.backendSessionId}
+        sessionId={forwardTab.backendSessionId}
+        destination={forwardTab.title}
+        onClose={() => setForwardSessionId(null)}
+      />}
 
       {serialModalOpen && (
         <SerialConnectModal
