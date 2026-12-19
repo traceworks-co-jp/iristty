@@ -314,6 +314,59 @@ body,
   gap: var(--iris-space-2);
 }
 
+.guardrail-dialog {
+  max-width: 720px;
+}
+
+.guardrail-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  max-height: 240px;
+  padding: var(--iris-space-3);
+  background-color: var(--iris-surface-terminal);
+  color: var(--iris-text-primary);
+  font-family: var(--iris-font-mono);
+  font-variant-numeric: tabular-nums;
+  unicode-bidi: plaintext;
+}
+
+.guardrail-check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--iris-space-2);
+}
+
+.guardrail-check input {
+  accent-color: var(--iris-accent-primary);
+}
+
+.guardrail-check input:hover:not(:disabled) {
+  outline: 1px solid var(--iris-border-strong);
+}
+
+.guardrail-check input:active:not(:disabled) {
+  outline: 2px solid var(--iris-accent-primary);
+}
+
+.guardrail-check input:focus-visible {
+  outline: 2px solid var(--iris-border-focus);
+  outline-offset: var(--iris-space-1);
+}
+
+.guardrail-check input:disabled {
+  cursor: not-allowed;
+}
+
+.guardrail-dialog .btn-secondary:active:not(:disabled) {
+  background-color: var(--iris-surface-active);
+}
+
+.guardrail-findings {
+  padding-inline-start: var(--iris-space-6);
+  color: var(--iris-status-warning);
+}
+
 .terminal-stage {
   position: relative;
   display: flex;

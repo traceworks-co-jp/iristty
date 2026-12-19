@@ -1,4 +1,5 @@
 pub mod diagnostics;
+pub mod guardrail;
 pub mod logger;
 pub mod profiles;
 pub mod pty;
