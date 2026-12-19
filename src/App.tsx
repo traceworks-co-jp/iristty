@@ -54,6 +54,24 @@ export function App() {
   const sessionClosers = useRef(new Map<string, () => Promise<void>>());
   const tabActions = useRef(new Set<string>());
   const [pendingTabIds, setPendingTabIds] = useState<Set<string>>(new Set());
+  const [profileUseError, setProfileUseError] = useState<{ id: string; error: string } | null>(null);
+  const touchingProfiles = useRef(new Set<string>());
+  const [touchingProfileIds, setTouchingProfileIds] = useState<Set<string>>(new Set());
+
+  const touchProfile = async (id: string) => {
+    if (touchingProfiles.current.has(id)) return;
+    touchingProfiles.current.add(id);
+    setTouchingProfileIds(new Set(touchingProfiles.current));
+    try {
+      await invoke("touch_connection_profile", { id });
+      setProfileUseError((previous) => previous?.id === id ? null : previous);
+    } catch (err: unknown) {
+      setProfileUseError({ id, error: String(err) });
+    } finally {
+      touchingProfiles.current.delete(id);
+      setTouchingProfileIds(new Set(touchingProfiles.current));
+    }
+  };
 
   useEffect(() => {
     void invoke<RuntimeInfo>("get_runtime_info").then(setRuntime);
@@ -182,7 +200,7 @@ export function App() {
     setActiveTabId(newTab.tabId);
   };
 
-  const openNewSshTab = (draft: SshConnectionDraft) => {
+  const openNewSshTab = (draft: SshConnectionDraft, profileId?: string) => {
     setSshModalOpen(false);
     const id = `tab-${nextTabCounter++}`;
     const newTab: TabDescriptor = {
@@ -194,14 +212,16 @@ export function App() {
       status: "connecting",
       errorMessage: null,
       pendingHostKey: null,
-      cols: 120,
-      rows: 32,
+      cols: draft.cols ?? 120,
+      rows: draft.rows ?? 32,
+      profileId,
     };
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(id);
+    if (profileId) void touchProfile(profileId);
   };
 
-  const openNewSerialTab = (draft: SerialConnectionDraft) => {
+  const openNewSerialTab = (draft: SerialConnectionDraft, profileId?: string) => {
     setSerialModalOpen(false);
     const id = `tab-${nextTabCounter++}`;
     const newTab: TabDescriptor = {
@@ -215,9 +235,11 @@ export function App() {
       pendingHostKey: null,
       cols: 120,
       rows: 32,
+      profileId,
     };
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(id);
+    if (profileId) void touchProfile(profileId);
   };
 
   const trustHostKeyAndReconnect = (tab: TabDescriptor) => runTabAction(tab.tabId, async () => {
@@ -247,6 +269,7 @@ export function App() {
   const reconnectTab = (tab: TabDescriptor) => runTabAction(tab.tabId, async () => {
     if (!(await closeExistingSession(tab))) return;
     sessionClosers.current.delete(tab.tabId);
+    if (tab.profileId) void touchProfile(tab.profileId);
     const freshTarget =
       tab.target.kind === "local"
         ? ({ kind: "local" } as const)
@@ -385,6 +408,17 @@ export function App() {
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
           />
+          {profileUseError && (
+            <div className="state-card state-card-error" role="alert">
+              <span>{t("profileTouchFailed", { error: profileUseError.error })}</span>
+              <button type="button" className="btn btn-secondary" disabled={touchingProfileIds.has(profileUseError.id)} onClick={() => void touchProfile(profileUseError.id)}>
+                {t("profileRetryTouch")}
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={() => setProfileUseError(null)}>
+                {t("close")}
+              </button>
+            </div>
+          )}
 
           {tabs.length === 0 ? (
             <div className="state-card">

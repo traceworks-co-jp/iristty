@@ -296,6 +296,24 @@ body,
   background-color: var(--iris-status-danger-hover);
 }
 
+.btn-danger:active:not(:disabled) {
+  background-color: var(--iris-status-danger-active);
+}
+
+.profile-controls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--iris-space-2);
+  color: var(--iris-text-secondary);
+  font-size: var(--iris-text-sm-size);
+}
+
+.profile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--iris-space-2);
+}
+
 .terminal-stage {
   position: relative;
   display: flex;
@@ -354,6 +372,8 @@ body,
 .modal-dialog {
   width: 100%;
   max-width: 520px;
+  max-height: 100%;
+  overflow-y: auto;
   background-color: var(--iris-surface-panel);
   border: 1px solid var(--iris-border-strong);
   border-radius: var(--iris-radius-lg);

@@ -107,6 +107,7 @@ export function TerminalPane({
 
     const tokenTheme = readTerminalThemeFromTokens();
     const term = new Terminal({
+      ...(target.kind === "ssh" ? { cols: target.config.cols ?? 120, rows: target.config.rows ?? 32 } : {}),
       screenReaderMode: true,
       cursorBlink: true,
       fontSize: 13,
