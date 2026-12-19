@@ -1,6 +1,7 @@
 pub mod diagnostics;
 pub mod guardrail;
 pub mod logger;
+pub mod port_forward;
 pub mod profiles;
 pub mod pty;
 pub mod serial;

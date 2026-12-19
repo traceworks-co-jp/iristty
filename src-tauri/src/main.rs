@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod guardrails;
+mod port_forwards;
 
 use iristty_core::diagnostics::{DiagnosticLogger, ErrorDetails, LogLevel, SupportBundleResult};
 use iristty_core::logger::{
@@ -22,7 +23,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, InvokeBody, Request, Response};
 use tauri::{AppHandle, Manager, State};
@@ -33,6 +34,7 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 type SerialPortGate = Arc<Mutex<()>>;
 
 struct AppState {
+    exit_phase: AtomicU8,
     sessions: Mutex<HashMap<String, Arc<dyn SessionTransport>>>,
     serial_ports: Mutex<HashMap<String, SerialPortGate>>,
     guarded_inputs: Mutex<HashMap<String, guardrails::GuardedInput>>,
@@ -902,6 +904,28 @@ async fn spawn_ssh_session(
                 });
             }
         },
+        {
+            let diagnostics = Arc::clone(&state.diagnostics);
+            let session_id = session_id.clone();
+            Arc::new(move |event: iristty_core::port_forward::ForwardEvent| {
+                use iristty_core::port_forward::ForwardAction;
+                let (name, level) = match event.action {
+                    ForwardAction::Started => ("port_forward.started", LogLevel::Info),
+                    ForwardAction::Stopped => ("port_forward.stopped", LogLevel::Info),
+                    ForwardAction::Error => ("port_forward.error", LogLevel::Error),
+                };
+                diagnostics.record(
+                    level,
+                    "iristty_core::port_forward",
+                    name,
+                    Some(&session_id),
+                    None,
+                    name,
+                    None,
+                    json!({ "ruleId": event.rule_id, "kind": event.kind, "code": event.code }),
+                );
+            })
+        },
     )
     .await;
 
@@ -1094,20 +1118,43 @@ fn close_session_blocking(session_id: &str, state: &AppState) -> Result<(), Stri
     Ok(())
 }
 
-fn main() {
+fn shutdown_all_sessions(state: &AppState) -> Result<(), String> {
+    let ids: Vec<String> = state
+        .sessions
+        .lock()
+        .map_err(|_| "session map lock poisoned".to_string())?
+        .keys()
+        .cloned()
+        .collect();
+    let mut failures = 0;
+    for id in ids {
+        if close_session_blocking(&id, state).is_err() {
+            failures += 1;
+        }
+    }
+    if failures == 0 {
+        Ok(())
+    } else {
+        Err(format!("{failures} session shutdowns failed"))
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (portable_mode, data_dir) = resolve_data_dir();
     let audit_hook = Arc::new(iristty_hooks::DefaultOssHooks);
-    let logger = Arc::new(
-        StructuredLogger::open(&data_dir.join("session_logs.db"), audit_hook)
-            .expect("failed to initialize StructuredLogger"),
-    );
-    let diagnostics = Arc::new(
-        DiagnosticLogger::open(&data_dir, env!("CARGO_PKG_VERSION"), portable_mode)
-            .expect("failed to initialize DiagnosticLogger"),
-    );
+    let logger = Arc::new(StructuredLogger::open(
+        &data_dir.join("session_logs.db"),
+        audit_hook,
+    )?);
+    let diagnostics = Arc::new(DiagnosticLogger::open(
+        &data_dir,
+        env!("CARGO_PKG_VERSION"),
+        portable_mode,
+    )?);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(AppState {
+            exit_phase: AtomicU8::new(0),
             sessions: Mutex::new(HashMap::new()),
             serial_ports: Mutex::new(HashMap::new()),
             guarded_inputs: Mutex::new(HashMap::new()),
@@ -1137,9 +1184,48 @@ fn main() {
             resolve_session_input,
             resize_session,
             close_session,
+            port_forwards::list_port_forwards,
+            port_forwards::add_port_forward,
+            port_forwards::start_port_forward,
+            port_forwards::stop_port_forward,
+            port_forwards::delete_port_forward,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running IrisTTY desktop application");
+        .build(tauri::generate_context!())?;
+    app.run(|app, event| {
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            let state = app.state::<AppState>();
+            if state.exit_phase.load(Ordering::Acquire) == 2 {
+                return;
+            }
+            api.prevent_exit();
+            if state
+                .exit_phase
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let state = app.state::<AppState>();
+                    let result = shutdown_all_sessions(&state);
+                    if let Err(error) = &result {
+                        state.diagnostics.record(
+                            LogLevel::Error,
+                            "iristty_desktop::lifecycle",
+                            "app.shutdown.failed",
+                            None,
+                            None,
+                            error,
+                            None,
+                            json!({}),
+                        );
+                    }
+                    state.exit_phase.store(2, Ordering::Release);
+                    app.exit(if result.is_ok() { code.unwrap_or(0) } else { 1 });
+                });
+            }
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1162,6 +1248,7 @@ mod tests {
                 NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
             ));
             let state = AppState {
+                exit_phase: AtomicU8::new(0),
                 sessions: Mutex::new(HashMap::new()),
                 serial_ports: Mutex::new(HashMap::new()),
                 guarded_inputs: Mutex::new(HashMap::new()),
@@ -1224,6 +1311,33 @@ mod tests {
         fn shutdown_and_wait(&self) -> Result<(), TransportError> {
             (self.close)()
         }
+    }
+
+    #[test]
+    fn app_shutdown_attempts_all_sessions_even_when_one_transport_fails() {
+        let fixture = TestApp::new();
+        let state = fixture.state();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        for (id, fail) in [("test-failed", true), ("test-ok", false)] {
+            let attempts = Arc::clone(&attempts);
+            state.sessions.lock().unwrap().insert(
+                id.into(),
+                Arc::new(TestTransport {
+                    close: Box::new(move || {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        if fail {
+                            Err(TransportError::Io("test shutdown failure".into()))
+                        } else {
+                            Ok(())
+                        }
+                    }),
+                }),
+            );
+        }
+        assert!(shutdown_all_sessions(&state).is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(!state.sessions.lock().unwrap().contains_key("test-ok"));
+        assert!(state.sessions.lock().unwrap().contains_key("test-failed"));
     }
 
     struct InputTransport {
