@@ -44,6 +44,7 @@ export interface TabDescriptor {
   environment: EnvironmentTag;
   target: SessionTarget;
   backendSessionId: string | null;
+  hexMode: boolean;
   status: "connecting" | "ready" | "closed" | "error";
   errorMessage: string | null;
   pendingHostKey: PendingHostKeyPrompt | null;

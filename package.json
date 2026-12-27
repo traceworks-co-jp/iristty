@@ -5,11 +5,13 @@
   "type": "module",
   "scripts": {
     "tokens": "node ./scripts/generate-tokens.mjs",
+    "icons": "node ./scripts/generate-icons.mjs",
     "predev": "npm run tokens",
     "dev": "vite",
     "prebuild": "npm run tokens",
     "build": "tsc && vite build",
     "test:clipboard": "node --experimental-strip-types --test tests/terminal-clipboard.test.mjs",
+    "test:serial-hex": "node --experimental-strip-types --test tests/serial-hex-mode.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
