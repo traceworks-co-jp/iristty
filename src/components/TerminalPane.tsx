@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -89,7 +89,7 @@ function isTerminalReport(data: string): boolean {
   return match?.[0] === data;
 }
 
-export function TerminalPane({
+export const TerminalPane = memo(function TerminalPane({
   tabId,
   isActive,
   hexMode,
@@ -453,4 +453,4 @@ export function TerminalPane({
       }}
     />}
   </>;
-}
+});

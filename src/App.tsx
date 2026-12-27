@@ -7,6 +7,7 @@ import { SshConnectModal } from "./components/SshConnectModal";
 import { TerminalPane } from "./components/TerminalPane";
 import { PortForwardDrawer } from "./components/PortForwardDrawer";
 import { SftpSidebar } from "./components/SftpSidebar";
+import { toggleSerialHexMode } from "./serialHexMode";
 import type {
   EnvironmentTag,
   PendingHostKeyPrompt,
@@ -34,6 +35,7 @@ function createLocalTab(label: string): TabDescriptor {
     environment: "local",
     target: { kind: "local" },
     backendSessionId: null,
+    hexMode: false,
     status: "connecting",
     errorMessage: null,
     pendingHostKey: null,
@@ -53,7 +55,6 @@ export function App() {
   const [serialModalOpen, setSerialModalOpen] = useState(false);
   const [logDrawerOpen, setLogDrawerOpen] = useState(false);
   const [forwardSessionId, setForwardSessionId] = useState<string | null>(null);
-  const [hexMode, setHexMode] = useState(false);
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
   const [theme, setTheme] = useState<"dark" | "high-contrast-dark">("dark");
   const [bundleNotice, setBundleNotice] = useState<string | null>(null);
@@ -262,6 +263,7 @@ export function App() {
       environment: draft.environment,
       target: { kind: "ssh", config: draft },
       backendSessionId: null,
+      hexMode: false,
       status: "connecting",
       errorMessage: null,
       pendingHostKey: null,
@@ -283,6 +285,7 @@ export function App() {
       environment: draft.environment,
       target: { kind: "serial", config: draft },
       backendSessionId: null,
+      hexMode: false,
       status: "connecting",
       errorMessage: null,
       pendingHostKey: null,
@@ -404,14 +407,6 @@ export function App() {
         <div className="topbar-right">
           <button type="button" className="btn btn-secondary" onClick={toggleLanguage}>
             {t("langToggle")}
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            aria-pressed={hexMode}
-            onClick={() => setHexMode((prev) => !prev)}
-          >
-            {hexMode ? t("hexModeOn") : t("hexModeOff")}
           </button>
           <button
             type="button"
@@ -598,6 +593,19 @@ export function App() {
           </div>
 
           <main className="terminal-stage">
+            {activeTab?.target.kind === "serial" && <div className="terminal-context-actions">
+              <button type="button" className="btn btn-secondary"
+                aria-pressed={activeTab.hexMode}
+                disabled={activeTab.status !== "ready" || !activeTab.backendSessionId || pendingTabIds.has(activeTab.tabId)}
+                onClick={() => {
+                  const sessionId = activeTab.backendSessionId;
+                  if (sessionId) {
+                    setTabs((previous) => toggleSerialHexMode(previous, activeTab.tabId, sessionId));
+                  }
+                }}>
+                {activeTab.hexMode ? t("hexModeOn") : t("hexModeOff")}
+              </button>
+            </div>}
             {activeTab?.target.kind === "ssh" && <div className="terminal-context-actions">
               <button type="button" className="btn btn-secondary"
                 disabled={activeTab.status !== "ready" || !activeTab.backendSessionId || pendingTabIds.has(activeTab.tabId)}
@@ -698,7 +706,7 @@ export function App() {
                     <TerminalPane
                       tabId={tab.tabId}
                       isActive={isCurrent}
-                      hexMode={hexMode}
+                      hexMode={tab.target.kind === "serial" && tab.hexMode}
                       target={tab.target}
                       theme={theme}
                       onSessionStarting={handleSessionStarting}

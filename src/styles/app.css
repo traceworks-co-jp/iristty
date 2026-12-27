@@ -627,6 +627,10 @@ body,
   background-color: var(--iris-surface-hover);
 }
 
+.terminal-context-actions .btn-secondary:active:not(:disabled) {
+  background-color: var(--iris-surface-active);
+}
+
 .btn-danger {
   background-color: var(--iris-status-danger);
   color: var(--iris-text-inverse);
